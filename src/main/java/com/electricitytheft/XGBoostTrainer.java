@@ -19,24 +19,84 @@ import ml.dmlc.xgboost4j.java.XGBoost;
 
 public class XGBoostTrainer {
 
-    // Automatically uses all 17 features
+    private static final int NUM_FOLDS = 5;
+    private static final int BOOSTING_ROUNDS = 150;
+
+    private static final double[] RECALL_TARGETS = {
+            0.90, 0.95, 0.98
+    };
+
+    private static final double[] TOP_PERCENTAGES = {
+            0.10, 0.15, 0.20, 0.25, 0.30
+    };
+
     private static final int NUM_FEATURES =
             XGBoostDataLoader.FEATURE_NAMES.length;
 
-    private static final int NUM_FOLDS = 5;
-    private static final int BOOSTING_ROUNDS = 150;
-    private static final double THRESHOLD = 0.50;
-    private static final Path OUTPUT_DIR = Path.of("results", "threshold_sweep");
-    private static final double MIN_REQUIRED_RECALL = 0.80;
+    private static final Path OUTPUT_DIR =
+            Path.of("results", "threshold_optimization");
+
+
+    // ==========================================
+    // RECORDS
+    // ==========================================
+
+    private record ValidationPrediction(
+            int fold,
+            int actual,
+            double score
+    ) {}
+
+    private record Metrics(
+            int tn,
+            int fp,
+            int fn,
+            int tp,
+            double accuracy,
+            double precision,
+            double recall,
+            double f1,
+            double f2,
+            double fpr,
+            double shortlistRate,
+            double workloadReduction
+    ) {}
+
+    private record ThresholdResult(
+            double threshold,
+            Metrics metrics
+    ) {}
+
+    private record TopKResult(
+            int fold,
+            double percentage,
+            int totalCustomers,
+            int totalFraud,
+            int k,
+            int captured,
+            int missed,
+            double precision,
+            double recall,
+            double lift,
+            double workloadReduction
+    ) {}
+
+
+    // ==========================================
+    // MAIN METHOD
+    // ==========================================
 
     public static void main(String[] args) throws Exception {
 
-        System.out.println("====================================");
-        System.out.println("POWER GUARD - XGBOOST BASELINE");
-        System.out.println("FEATURES: " + NUM_FEATURES);
-        System.out.println("====================================");
+        System.out.println("======================================");
+        System.out.println("XGBOOST ELECTRICITY THEFT DETECTION");
+        System.out.println("======================================");
 
-        // STEP 1: Load consumers and extracted features
+        System.out.println("Features: " + NUM_FEATURES);
+        System.out.println("Cross-validation folds: " + NUM_FOLDS);
+        System.out.println("Boosting rounds: " + BOOSTING_ROUNDS);
+        System.out.println("Threshold selection: DATA DRIVEN");
+
         List<XGBoostDataLoader.Consumer> consumers =
                 XGBoostDataLoader.load();
 
@@ -44,52 +104,81 @@ public class XGBoostTrainer {
                 new ArrayList<>();
 
         int holdoutCount = 0;
-        int holdoutTheft = 0;
 
-        // STEP 2: Separate development and test customers
+        // Separate development and final holdout
+
         for (XGBoostDataLoader.Consumer c : consumers) {
 
             if (c.development) {
-                development.add(c);
-            } else {
-                holdoutCount++;
 
-                if (c.label == 1) {
-                    holdoutTheft++;
+                if (c.fold < 0 || c.fold >= NUM_FOLDS) {
+                    throw new IllegalArgumentException(
+                            "Invalid development fold: " + c.fold
+                    );
                 }
+
+                if (c.label != 0 && c.label != 1) {
+                    throw new IllegalArgumentException(
+                            "Invalid class label: " + c.label
+                    );
+                }
+
+                development.add(c);
+
+            } else {
+
+                holdoutCount++;
             }
         }
 
-        System.out.println("Total customers: " + consumers.size());
-        System.out.println("Development: " + development.size());
-        System.out.println("Holdout: " + holdoutCount);
-        System.out.println("Holdout theft labels: " + holdoutTheft);
-        System.out.println("Final holdout excluded from CV.");
+        System.out.println(
+                "\nTotal consumers: " + consumers.size()
+        );
+
+        System.out.println(
+                "Development consumers: " + development.size()
+        );
+
+        System.out.println(
+                "Untouched holdout consumers: " + holdoutCount
+        );
 
         if (development.isEmpty()) {
+
             throw new IllegalStateException(
-                    "Development set is empty.");
+                    "Development dataset is empty."
+            );
         }
 
-        // Store evaluation results from all five folds
-        List<Double> foldPrecision = new ArrayList<>();
-        List<Double> foldRecall = new ArrayList<>();
-        List<Double> foldF1 = new ArrayList<>();
-        List<Double> foldAP = new ArrayList<>();
-        List<Double> foldFPR = new ArrayList<>();
-        List<Double> foldTrainingTime = new ArrayList<>();
-        List<Double> foldInferenceTime = new ArrayList<>();
-
         Files.createDirectories(OUTPUT_DIR);
-        List<ValidationPrediction> allPredictions = new ArrayList<>();
-        List<ThresholdResult> thresholdResults = new ArrayList<>();
 
-        // STEP 3: Five-fold cross-validation
+        List<ValidationPrediction> allPredictions =
+                new ArrayList<>();
+
+        List<TopKResult> allTopKResults =
+                new ArrayList<>();
+
+        List<Double> averagePrecisions =
+                new ArrayList<>();
+
+        List<Double> trainingTimes =
+                new ArrayList<>();
+
+        List<Double> inferenceTimes =
+                new ArrayList<>();
+
+
+        // ==========================================
+        // FIVE-FOLD CROSS-VALIDATION
+        // ==========================================
+
         for (int fold = 0; fold < NUM_FOLDS; fold++) {
 
-            System.out.println("\n====================================");
-            System.out.println("VALIDATION FOLD " + fold);
-            System.out.println("====================================");
+            System.out.println("\n======================================");
+            System.out.println(
+                    "FOLD " + (fold + 1) + "/" + NUM_FOLDS
+            );
+            System.out.println("======================================");
 
             List<XGBoostDataLoader.Consumer> training =
                     new ArrayList<>();
@@ -97,51 +186,76 @@ public class XGBoostTrainer {
             List<XGBoostDataLoader.Consumer> validation =
                     new ArrayList<>();
 
-            // Four folds for training, one for validation
             for (XGBoostDataLoader.Consumer c : development) {
 
                 if (c.fold == fold) {
+
                     validation.add(c);
+
                 } else {
+
                     training.add(c);
                 }
             }
 
             if (training.isEmpty() || validation.isEmpty()) {
+
                 throw new IllegalStateException(
-                        "Empty training or validation fold: " + fold);
+                        "Empty training or validation fold: " + fold
+                );
             }
 
-            // STEP 4: Count normal and theft customers
-            int positives = 0;
-            int negatives = 0;
+
+            // ==========================================
+            // FOLD-SPECIFIC CLASS WEIGHT
+            // ==========================================
+
+            int positiveCount = 0;
+            int negativeCount = 0;
 
             for (XGBoostDataLoader.Consumer c : training) {
 
                 if (c.label == 1) {
-                    positives++;
+
+                    positiveCount++;
+
                 } else {
-                    negatives++;
+
+                    negativeCount++;
                 }
             }
 
-            if (positives == 0 || negatives == 0) {
+            if (positiveCount == 0 || negativeCount == 0) {
+
                 throw new IllegalStateException(
-                        "Training fold contains only one class.");
+                        "Both classes are required in training."
+                );
             }
 
-            // STEP 5: Calculate class imbalance weight
             double scalePosWeight =
-                    (double) negatives / positives;
+                    (double) negativeCount / positiveCount;
 
-            System.out.println("Training: " + training.size());
-            System.out.println("Validation: " + validation.size());
-            System.out.println("Normal customers: " + negatives);
-            System.out.println("Theft customers: " + positives);
+            System.out.println(
+                    "Training samples: " + training.size()
+            );
+
+            System.out.println(
+                    "Validation samples: " + validation.size()
+            );
+
+            System.out.println(
+                    "Training fraud cases: " + positiveCount
+            );
+
+            System.out.println(
+                    "Training genuine cases: " + negativeCount
+            );
 
             System.out.printf(
+                    Locale.ROOT,
                     "scale_pos_weight: %.4f%n",
-                    scalePosWeight);
+                    scalePosWeight
+            );
 
             DMatrix trainMatrix = null;
             DMatrix validationMatrix = null;
@@ -149,52 +263,52 @@ public class XGBoostTrainer {
 
             try {
 
-                // STEP 6: Convert feature vectors to DMatrix
                 trainMatrix = createMatrix(training);
+
                 validationMatrix = createMatrix(validation);
 
-                // STEP 7: XGBoost hyperparameters
-                Map<String, Object> params = new HashMap<>();
 
-                // Binary classification
+                // ==========================================
+                // XGBOOST HYPERPARAMETERS
+                // ==========================================
+
+                Map<String, Object> params =
+                        new HashMap<>();
+
                 params.put("objective", "binary:logistic");
                 params.put("booster", "gbtree");
-
-                // Histogram-based tree construction
                 params.put("tree_method", "hist");
 
-                // Baseline hyperparameters
                 params.put("max_depth", 5);
                 params.put("eta", 0.05);
                 params.put("min_child_weight", 1);
 
-                // Random sampling
                 params.put("subsample", 0.8);
                 params.put("colsample_bytree", 0.8);
 
-                // Regularization
                 params.put("gamma", 0.0);
                 params.put("lambda", 1.0);
                 params.put("alpha", 0.0);
 
-                // Class imbalance handling
                 params.put(
                         "scale_pos_weight",
-                        scalePosWeight);
+                        scalePosWeight
+                );
 
-                // Evaluation metric
                 params.put("eval_metric", "aucpr");
 
-                // Reproducibility
                 params.put("seed", 42);
                 params.put("verbosity", 0);
 
-                // Empty watches: no per-round logging
                 Map<String, DMatrix> watches =
                         new HashMap<>();
 
-                // STEP 8: Train XGBoost
-                long trainingStart = System.nanoTime();
+
+                // ==========================================
+                // TRAIN MODEL
+                // ==========================================
+
+                long trainStart = System.nanoTime();
 
                 model = XGBoost.train(
                         trainMatrix,
@@ -202,30 +316,28 @@ public class XGBoostTrainer {
                         BOOSTING_ROUNDS,
                         watches,
                         null,
-                        null);
+                        null
+                );
 
-                double trainingSeconds =
-                        (System.nanoTime() - trainingStart)
-                                / 1e9;
+                double trainSeconds =
+                        (System.nanoTime() - trainStart) / 1e9;
 
-                // STEP 9: Predict validation probabilities
+                trainingTimes.add(trainSeconds);
+
+
+                // ==========================================
+                // VALIDATION PREDICTIONS
+                // ==========================================
+
                 long inferenceStart = System.nanoTime();
 
                 float[][] predictions =
                         model.predict(validationMatrix);
 
                 double inferenceSeconds =
-                        (System.nanoTime() - inferenceStart)
-                                / 1e9;
+                        (System.nanoTime() - inferenceStart) / 1e9;
 
-                foldTrainingTime.add(trainingSeconds);
-                foldInferenceTime.add(inferenceSeconds);
-
-                // STEP 10: Initialize confusion matrix
-                int tp = 0;
-                int tn = 0;
-                int fp = 0;
-                int fn = 0;
+                inferenceTimes.add(inferenceSeconds);
 
                 double[] scores =
                         new double[validation.size()];
@@ -233,99 +345,123 @@ public class XGBoostTrainer {
                 int[] labels =
                         new int[validation.size()];
 
-                // STEP 11: Evaluate each prediction
+                int validationFraud = 0;
+
                 for (int i = 0; i < validation.size(); i++) {
 
-                    double probability = predictions[i][0];
-                    int actual = validation.get(i).label;
+                    scores[i] = predictions[i][0];
 
-                    int predicted =
-                            probability >= THRESHOLD ? 1 : 0;
+                    labels[i] = validation.get(i).label;
 
-                    scores[i] = probability;
-                    labels[i] = actual;
-
-                    if (predicted == 1 && actual == 1) {
-                        tp++;
-                    } else if (predicted == 0 && actual == 0) {
-                        tn++;
-                    } else if (predicted == 1) {
-                        fp++;
-                    } else {
-                        fn++;
+                    if (!Double.isFinite(scores[i])) {
+                        throw new IllegalStateException(
+                                "Non-finite prediction score."
+                        );
                     }
+
+                    if (labels[i] == 1) {
+                        validationFraud++;
+                    }
+
+                    allPredictions.add(
+                            new ValidationPrediction(
+                                    fold,
+                                    labels[i],
+                                    scores[i]
+                            )
+                    );
                 }
 
-                // Evaluate all candidate thresholds using this fold's predictions.
-                for (int step = 1; step <= 19; step++) {
-                    double threshold = step * 0.05;
-                    thresholdResults.add(evaluateThreshold(fold, scores, labels, threshold));
+                if (validationFraud == 0 ||
+                        validationFraud == validation.size()) {
+
+                    throw new IllegalStateException(
+                            "Both classes are required in validation."
+                    );
                 }
-                for (int i = 0; i < scores.length; i++) {
-                    allPredictions.add(new ValidationPrediction(fold, labels[i], scores[i]));
-                }
 
-                // STEP 12: Calculate evaluation metrics
-                double precision =
-                        divide(tp, tp + fp);
+                System.out.println(
+                        "Validation fraud cases: " + validationFraud
+                );
 
-                double recall =
-                        divide(tp, tp + fn);
 
-                double f1 =
-                        divide(
-                                2.0 * precision * recall,
-                                precision + recall);
+                // ==========================================
+                // AVERAGE PRECISION
+                // ==========================================
 
-                double fpr =
-                        divide(fp, fp + tn);
-
-                double averagePrecision =
+                double ap =
                         averagePrecision(scores, labels);
 
-                foldPrecision.add(precision);
-                foldRecall.add(recall);
-                foldF1.add(f1);
-                foldFPR.add(fpr);
-                foldAP.add(averagePrecision);
-
-                // STEP 13: Display fold results
-                System.out.println("\nRESULTS");
+                averagePrecisions.add(ap);
 
                 System.out.printf(
-                        "Precision: %.4f%n", precision);
+                        Locale.ROOT,
+                        "%nAverage Precision: %.6f%n",
+                        ap
+                );
+
+
+                // ==========================================
+                // TOP-K EVALUATION
+                // ==========================================
+
+                System.out.println("\nTOP-K EVALUATION");
 
                 System.out.printf(
-                        "Recall: %.4f%n", recall);
+                        "%-10s %-8s %-10s %-10s %-10s %-10s%n",
+                        "Top %",
+                        "K",
+                        "Precision",
+                        "Recall",
+                        "Lift",
+                        "Reduction"
+                );
+
+                for (double percentage : TOP_PERCENTAGES) {
+
+                    TopKResult result =
+                            evaluateTopK(
+                                    fold,
+                                    scores,
+                                    labels,
+                                    percentage
+                            );
+
+                    allTopKResults.add(result);
+
+                    System.out.printf(
+                            Locale.ROOT,
+                            "%-10.0f %-8d %-10.4f %-10.4f "
+                                    + "%-10.4f %-9.2f%%%n",
+
+                            percentage * 100,
+                            result.k(),
+                            result.precision(),
+                            result.recall(),
+                            result.lift(),
+                            result.workloadReduction() * 100
+                    );
+                }
+
+
+                // ==========================================
+                // EXECUTION TIME
+                // ==========================================
 
                 System.out.printf(
-                        "F1-score: %.4f%n", f1);
+                        Locale.ROOT,
+                        "%nTraining time: %.3f seconds%n",
+                        trainSeconds
+                );
 
                 System.out.printf(
-                        "Average Precision: %.4f%n",
-                        averagePrecision);
-
-                System.out.printf(
-                        "False Positive Rate: %.4f%n", fpr);
-
-                System.out.printf(
-                        "Training time: %.3f seconds%n",
-                        trainingSeconds);
-
-                System.out.printf(
+                        Locale.ROOT,
                         "Inference time: %.3f seconds%n",
-                        inferenceSeconds);
-
-                System.out.println("\nConfusion Matrix:");
-                System.out.println(
-                        "TN = " + tn + " | FP = " + fp);
-
-                System.out.println(
-                        "FN = " + fn + " | TP = " + tp);
+                        inferenceSeconds
+                );
 
             } finally {
 
-                // STEP 14: Release native resources
                 if (model != null) {
                     model.dispose();
                 }
@@ -340,180 +476,235 @@ public class XGBoostTrainer {
             }
         }
 
-        // STEP 15: Calculate mean CV results
-        System.out.println("\n====================================");
-        System.out.println("5-FOLD CROSS-VALIDATION SUMMARY");
-        System.out.println("====================================");
+
+        // ==========================================
+        // POOLED OUT-OF-FOLD PREDICTIONS
+        // ==========================================
+
+        double[] allScores =
+                new double[allPredictions.size()];
+
+        int[] allLabels =
+                new int[allPredictions.size()];
+
+        for (int i = 0; i < allPredictions.size(); i++) {
+
+            ValidationPrediction p =
+                    allPredictions.get(i);
+
+            allScores[i] = p.score();
+
+            allLabels[i] = p.actual();
+        }
+
+        if (allPredictions.size() != development.size()) {
+
+            throw new IllegalStateException(
+                    "OOF prediction count does not match "
+                            + "development dataset size."
+            );
+        }
+
+
+        // ==========================================
+        // CROSS-VALIDATION SUMMARY
+        // ==========================================
+
+        System.out.println("\n======================================");
+        System.out.println("CROSS-VALIDATION SUMMARY");
+        System.out.println("======================================");
 
         System.out.printf(
-                "Mean Precision: %.4f%n",
-                mean(foldPrecision));
+                Locale.ROOT,
+                "Mean Average Precision: %.6f%n",
+                mean(averagePrecisions)
+        );
 
         System.out.printf(
-                "Mean Recall: %.4f%n",
-                mean(foldRecall));
+                Locale.ROOT,
+                "AP Standard Deviation: %.6f%n",
+                standardDeviation(averagePrecisions)
+        );
 
         System.out.printf(
-                "Mean F1-score: %.4f%n",
-                mean(foldF1));
+                Locale.ROOT,
+                "Pooled OOF Average Precision: %.6f%n",
+                averagePrecision(allScores, allLabels)
+        );
 
         System.out.printf(
-                "Mean Average Precision: %.4f%n",
-                mean(foldAP));
+                Locale.ROOT,
+                "Mean training time: %.3f seconds%n",
+                mean(trainingTimes)
+        );
 
         System.out.printf(
-                "Mean False Positive Rate: %.4f%n",
-                mean(foldFPR));
+                Locale.ROOT,
+                "Mean inference time: %.3f seconds%n",
+                mean(inferenceTimes)
+        );
 
-        System.out.printf(
-                "Mean Training Time: %.3f seconds%n",
-                mean(foldTrainingTime));
 
-        System.out.printf(
-                "Mean Inference Time: %.3f seconds%n",
-                mean(foldInferenceTime));
+        // ==========================================
+        // AUTOMATIC THRESHOLD OPTIMIZATION
+        // ==========================================
 
-        writeOutputs(thresholdResults, allPredictions);
-        printThresholdSummary(thresholdResults);
-        System.out.println("\nFinal holdout remains untouched.");
+        List<ThresholdResult> sweep =
+                thresholdSweep(allScores, allLabels);
+
+        System.out.println("\n======================================");
+        System.out.println("THRESHOLD OPTIMIZATION");
+        System.out.println("======================================");
+
         System.out.println(
-                "17-feature weighted XGBoost baseline completed.");
+                "Thresholds evaluated: " + sweep.size()
+        );
+
+        ThresholdResult bestF1 =
+                selectBestF1(sweep);
+
+        ThresholdResult bestF2 =
+                selectBestF2(sweep);
+
+        List<ThresholdResult> candidates =
+                new ArrayList<>();
+
+        List<String> candidateNames =
+                new ArrayList<>();
+
+
+        // Maximum F1
+
+        candidates.add(bestF1);
+        candidateNames.add("Maximum_F1");
+
+        System.out.println("\nMAXIMUM F1 THRESHOLD");
+
+        printThresholdResult(bestF1);
+
+
+        // Maximum F2
+
+        candidates.add(bestF2);
+        candidateNames.add("Maximum_F2");
+
+        System.out.println("\nMAXIMUM F2 THRESHOLD");
+
+        printThresholdResult(bestF2);
+
+
+        // Recall-constrained thresholds
+
+        for (double target : RECALL_TARGETS) {
+
+            ThresholdResult result =
+                    selectThreshold(sweep, target);
+
+            System.out.printf(
+                    Locale.ROOT,
+                    "%nMINIMUM FPR WITH RECALL >= %.0f%%%n",
+                    target * 100
+            );
+
+            if (result == null) {
+
+                System.out.println(
+                        "No qualifying threshold found."
+                );
+
+                continue;
+            }
+
+            candidates.add(result);
+
+            candidateNames.add(
+                    "Recall_" + Math.round(target * 100)
+            );
+
+            printThresholdResult(result);
+        }
+
+
+        // ==========================================
+        // TOP-K SUMMARY
+        // ==========================================
+
+        printTopKSummary(allTopKResults);
+
+
+        // ==========================================
+        // SAVE RESULTS
+        // ==========================================
+
+        saveThresholdSweep(sweep);
+
+        saveThresholdCandidates(
+                candidates,
+                candidateNames
+        );
+
+        saveOOFPredictions(allPredictions);
+
+        saveTopKResults(allTopKResults);
+
+        saveTopKSummary(allTopKResults);
+
+        saveFoldSummary(
+                averagePrecisions,
+                trainingTimes,
+                inferenceTimes
+        );
+
+
+        // ==========================================
+        // FINAL SUMMARY
+        // ==========================================
+
+        System.out.println("\n======================================");
+        System.out.println("FINAL SUMMARY");
+        System.out.println("======================================");
+
+        System.out.println(
+                "No fixed classification threshold was used."
+        );
+
+        System.out.println(
+                "Threshold candidates were selected "
+                        + "using development OOF predictions."
+        );
+
+        System.out.println(
+                "Compare recall, precision, FPR and workload "
+                        + "before selecting the final threshold."
+        );
+
+        System.out.println(
+                "Final holdout dataset was not used "
+                        + "for model fitting or threshold selection."
+        );
+
+        System.out.println(
+                "Results saved to: "
+                        + OUTPUT_DIR.toAbsolutePath()
+        );
     }
 
-    private record ValidationPrediction(int fold, int actual, double score) {}
 
-    private record ThresholdResult(int fold, double threshold,
-                                   int tn, int fp, int fn, int tp,
-                                   double precision, double recall,
-                                   double f1, double fpr) {}
+    // ==========================================
+    // CREATE DMATRIX
+    // ==========================================
 
-    private static ThresholdResult evaluateThreshold(
-            int fold, double[] scores, int[] labels, double threshold) {
-        int tn = 0, fp = 0, fn = 0, tp = 0;
-        for (int i = 0; i < scores.length; i++) {
-            boolean predicted = scores[i] >= threshold;
-            if (predicted && labels[i] == 1) tp++;
-            else if (predicted) fp++;
-            else if (labels[i] == 1) fn++;
-            else tn++;
-        }
-        double precision = divide(tp, tp + fp);
-        double recall = divide(tp, tp + fn);
-        double f1 = divide(2.0 * precision * recall, precision + recall);
-        double fpr = divide(fp, fp + tn);
-        return new ThresholdResult(fold, threshold, tn, fp, fn, tp,
-                precision, recall, f1, fpr);
-    }
-
-    private static void writeOutputs(List<ThresholdResult> results,
-                                     List<ValidationPrediction> predictions)
-            throws Exception {
-        try (BufferedWriter writer = Files.newBufferedWriter(
-                OUTPUT_DIR.resolve("threshold_results_by_fold.csv"), StandardCharsets.UTF_8)) {
-            writer.write("fold,threshold,tn,fp,fn,tp,precision,recall,f1,fpr\n");
-            for (ThresholdResult r : results) {
-                writer.write(String.format(Locale.ROOT,
-                        "%d,%.2f,%d,%d,%d,%d,%.8f,%.8f,%.8f,%.8f%n",
-                        r.fold, r.threshold, r.tn, r.fp, r.fn, r.tp,
-                        r.precision, r.recall, r.f1, r.fpr));
-            }
-        }
-        try (BufferedWriter writer = Files.newBufferedWriter(
-                OUTPUT_DIR.resolve("oof_predictions.csv"), StandardCharsets.UTF_8)) {
-            writer.write("fold,actual_label,theft_probability\n");
-            for (ValidationPrediction p : predictions) {
-                writer.write(String.format(Locale.ROOT,
-                        "%d,%d,%.10f%n", p.fold, p.actual, p.score));
-            }
-        }
-        try (BufferedWriter writer = Files.newBufferedWriter(
-                OUTPUT_DIR.resolve("threshold_summary.csv"), StandardCharsets.UTF_8)) {
-            writer.write("threshold,tn,fp,fn,tp,precision,recall,f1,fpr,mean_fold_f1,mean_fold_fpr\n");
-            for (int step = 1; step <= 19; step++) {
-                double t = step * 0.05;
-                int tn = 0, fp = 0, fn = 0, tp = 0;
-                double f1Sum = 0, fprSum = 0;
-                int folds = 0;
-                for (ThresholdResult r : results) {
-                    if (Math.abs(r.threshold - t) < 1e-9) {
-                        tn += r.tn; fp += r.fp; fn += r.fn; tp += r.tp;
-                        f1Sum += r.f1; fprSum += r.fpr;
-                        folds++;
-                    }
-                }
-                double precision = divide(tp, tp + fp);
-                double recall = divide(tp, tp + fn);
-                double f1 = divide(2 * precision * recall, precision + recall);
-                double fpr = divide(fp, fp + tn);
-                writer.write(String.format(Locale.ROOT,
-                        "%.2f,%d,%d,%d,%d,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f%n",
-                        t, tn, fp, fn, tp, precision, recall, f1, fpr,
-                        divide(f1Sum, folds), divide(fprSum, folds)));
-            }
-        }
-        System.out.println("Saved threshold results to " + OUTPUT_DIR.toAbsolutePath());
-    }
-
-    private static void printThresholdSummary(List<ThresholdResult> results) {
-        double bestF1 = -1;
-        double bestF1Threshold = Double.NaN;
-        double bestConstrainedFpr = Double.POSITIVE_INFINITY;
-        double bestConstrainedRecall = -1;
-        double bestConstrainedThreshold = Double.NaN;
-        System.out.println("\n====================================");
-        System.out.println("THRESHOLD SWEEP (POOLED OOF CONFUSION MATRICES)");
-        System.out.println("====================================");
-        System.out.println("Threshold  Precision  Recall   F1      FPR");
-        for (int step = 1; step <= 19; step++) {
-            double t = step * 0.05;
-            int tn = 0, fp = 0, fn = 0, tp = 0;
-            for (ThresholdResult r : results) {
-                if (Math.abs(r.threshold - t) < 1e-9) {
-                    tn += r.tn; fp += r.fp; fn += r.fn; tp += r.tp;
-                }
-            }
-            double precision = divide(tp, tp + fp);
-            double recall = divide(tp, tp + fn);
-            double f1 = divide(2 * precision * recall, precision + recall);
-            double fpr = divide(fp, fp + tn);
-            System.out.printf(Locale.ROOT, "%.2f       %.4f     %.4f  %.4f  %.4f%n",
-                    t, precision, recall, f1, fpr);
-            if (f1 > bestF1) {
-                bestF1 = f1;
-                bestF1Threshold = t;
-            }
-            if (recall >= MIN_REQUIRED_RECALL
-                    && (fpr < bestConstrainedFpr
-                        || (fpr == bestConstrainedFpr && recall > bestConstrainedRecall))) {
-                bestConstrainedFpr = fpr;
-                bestConstrainedRecall = recall;
-                bestConstrainedThreshold = t;
-            }
-        }
-        System.out.printf(Locale.ROOT, "Best pooled OOF F1 threshold: %.2f (F1 %.4f)%n",
-                bestF1Threshold, bestF1);
-        if (Double.isNaN(bestConstrainedThreshold)) {
-            System.out.printf(Locale.ROOT,
-                    "No threshold reached the required %.0f%% recall.%n", MIN_REQUIRED_RECALL * 100);
-        } else {
-            System.out.printf(Locale.ROOT,
-                    "Lowest-FPR threshold with recall >= %.0f%%: %.2f (FPR %.4f, recall %.4f)%n",
-                    MIN_REQUIRED_RECALL * 100, bestConstrainedThreshold,
-                    bestConstrainedFpr, bestConstrainedRecall);
-        }
-        System.out.println("NOTE: Thresholds above are selected on the same OOF results used");
-        System.out.println("to display metrics; selected-threshold performance is not nested-CV unbiased.");
-    }
-
-    // Convert Consumer objects to XGBoost DMatrix
     private static DMatrix createMatrix(
-            List<XGBoostDataLoader.Consumer> consumers)
-            throws Exception {
+            List<XGBoostDataLoader.Consumer> consumers
+    ) throws Exception {
 
         int rows = consumers.size();
 
-        float[] data = new float[rows * NUM_FEATURES];
-        float[] labels = new float[rows];
+        float[] data =
+                new float[rows * NUM_FEATURES];
+
+        float[] labels =
+                new float[rows];
 
         for (int i = 0; i < rows; i++) {
 
@@ -521,8 +712,10 @@ public class XGBoostTrainer {
                     consumers.get(i);
 
             if (c.features.length != NUM_FEATURES) {
+
                 throw new IllegalArgumentException(
-                        "Incorrect number of features.");
+                        "Incorrect feature count for consumer " + i
+                );
             }
 
             System.arraycopy(
@@ -530,7 +723,8 @@ public class XGBoostTrainer {
                     0,
                     data,
                     i * NUM_FEATURES,
-                    NUM_FEATURES);
+                    NUM_FEATURES
+            );
 
             labels[i] = c.label;
         }
@@ -539,77 +733,1057 @@ public class XGBoostTrainer {
                 data,
                 rows,
                 NUM_FEATURES,
-                Float.NaN);
+                Float.NaN
+        );
 
         matrix.setLabel(labels);
 
         return matrix;
     }
 
-    // Average Precision for ranked predictions
-    private static double averagePrecision(
+
+    // ==========================================
+    // CALCULATE CLASSIFICATION METRICS
+    // ==========================================
+
+    private static Metrics calculateMetrics(
+            int tn,
+            int fp,
+            int fn,
+            int tp
+    ) {
+
+        int total = tn + fp + fn + tp;
+
+        double accuracy =
+                divide(tp + tn, total);
+
+        double precision =
+                divide(tp, tp + fp);
+
+        double recall =
+                divide(tp, tp + fn);
+
+        double f1 =
+                divide(
+                        2.0 * precision * recall,
+                        precision + recall
+                );
+
+        double f2 =
+                divide(
+                        5.0 * precision * recall,
+                        4.0 * precision + recall
+                );
+
+        double fpr =
+                divide(fp, fp + tn);
+
+        double shortlistRate =
+                divide(tp + fp, total);
+
+        double workloadReduction =
+                1.0 - shortlistRate;
+
+        return new Metrics(
+                tn,
+                fp,
+                fn,
+                tp,
+                accuracy,
+                precision,
+                recall,
+                f1,
+                f2,
+                fpr,
+                shortlistRate,
+                workloadReduction
+        );
+    }
+
+
+    // ==========================================
+    // EVALUATE A SPECIFIC THRESHOLD
+    // ==========================================
+
+    private static Metrics evaluate(
             double[] scores,
-            int[] labels) {
+            int[] labels,
+            double threshold
+    ) {
 
-        Integer[] order = new Integer[scores.length];
+        int tn = 0;
+        int fp = 0;
+        int fn = 0;
+        int tp = 0;
 
-        int positiveCount = 0;
+        for (int i = 0; i < scores.length; i++) {
+
+            boolean predicted =
+                    scores[i] >= threshold;
+
+            if (predicted && labels[i] == 1) {
+
+                tp++;
+
+            } else if (predicted) {
+
+                fp++;
+
+            } else if (labels[i] == 1) {
+
+                fn++;
+
+            } else {
+
+                tn++;
+            }
+        }
+
+        return calculateMetrics(tn, fp, fn, tp);
+    }
+
+
+    // ==========================================
+    // SORT SCORES IN DESCENDING ORDER
+    // ==========================================
+
+    private static Integer[] rankScores(
+            double[] scores
+    ) {
+
+        Integer[] order =
+                new Integer[scores.length];
 
         for (int i = 0; i < scores.length; i++) {
 
             order[i] = i;
-
-            if (labels[i] == 1) {
-                positiveCount++;
-            }
         }
 
-        if (positiveCount == 0) {
-            return 0.0;
-        }
-
-        // Sort by highest predicted probability
         Arrays.sort(
                 order,
                 Comparator.comparingDouble(
-                        (Integer i) -> scores[i])
-                        .reversed());
+                        (Integer i) -> scores[i]
+                )
+                .reversed()
+                .thenComparingInt(i -> i)
+        );
 
-        int truePositives = 0;
-        double precisionSum = 0.0;
+        return order;
+    }
 
-        for (int rank = 0; rank < order.length; rank++) {
 
-            int index = order[rank];
+    // ==========================================
+    // EFFICIENT THRESHOLD SWEEP
+    // ==========================================
 
-            if (labels[index] == 1) {
+    private static List<ThresholdResult> thresholdSweep(
+            double[] scores,
+            int[] labels
+    ) {
 
-                truePositives++;
+        Integer[] order =
+                rankScores(scores);
 
-                precisionSum +=
-                        (double) truePositives / (rank + 1);
+        int positives = 0;
+
+        for (int label : labels) {
+
+            if (label == 1) {
+                positives++;
             }
         }
 
-        return precisionSum / positiveCount;
+        int tp = 0;
+        int fp = 0;
+
+        int fn = positives;
+        int tn = labels.length - positives;
+
+        List<ThresholdResult> results =
+                new ArrayList<>();
+
+        // Initial operating point:
+        // no customer is shortlisted.
+
+        results.add(
+                new ThresholdResult(
+                        Math.nextUp(scores[order[0]]),
+                        calculateMetrics(tn, fp, fn, tp)
+                )
+        );
+
+        int i = 0;
+
+        while (i < order.length) {
+
+            double threshold =
+                    scores[order[i]];
+
+            // Process identical scores together.
+
+            while (i < order.length &&
+                    Double.compare(
+                            scores[order[i]],
+                            threshold
+                    ) == 0) {
+
+                int index = order[i];
+
+                if (labels[index] == 1) {
+
+                    tp++;
+                    fn--;
+
+                } else {
+
+                    fp++;
+                    tn--;
+                }
+
+                i++;
+            }
+
+            Metrics metrics =
+                    calculateMetrics(tn, fp, fn, tp);
+
+            results.add(
+                    new ThresholdResult(
+                            threshold,
+                            metrics
+                    )
+            );
+        }
+
+        return results;
     }
 
-    // Safe division
+
+    // ==========================================
+    // SELECT RECALL-CONSTRAINED THRESHOLD
+    // ==========================================
+
+    private static ThresholdResult selectThreshold(
+            List<ThresholdResult> results,
+            double minimumRecall
+    ) {
+
+        ThresholdResult best = null;
+
+        for (ThresholdResult candidate : results) {
+
+            Metrics m =
+                    candidate.metrics();
+
+            if (m.recall() < minimumRecall) {
+
+                continue;
+            }
+
+            if (best == null) {
+
+                best = candidate;
+
+                continue;
+            }
+
+            Metrics currentBest =
+                    best.metrics();
+
+            // Primary objective: minimize FPR.
+            // Tie-breaker: maximize recall.
+
+            if (m.fpr() < currentBest.fpr() ||
+
+                    (m.fpr() == currentBest.fpr() &&
+                     m.recall() > currentBest.recall())) {
+
+                best = candidate;
+            }
+        }
+
+        return best;
+    }
+
+
+    // ==========================================
+    // MAXIMUM F1 THRESHOLD
+    // ==========================================
+
+    private static ThresholdResult selectBestF1(
+            List<ThresholdResult> results
+    ) {
+
+        return results.stream()
+
+                .max(
+                        Comparator.comparingDouble(
+                                (ThresholdResult r) ->
+                                        r.metrics().f1()
+                        )
+                        .thenComparingDouble(
+                                r -> r.metrics().recall()
+                        )
+                )
+
+                .orElseThrow();
+    }
+
+
+    // ==========================================
+    // MAXIMUM F2 THRESHOLD
+    // ==========================================
+
+    private static ThresholdResult selectBestF2(
+            List<ThresholdResult> results
+    ) {
+
+        return results.stream()
+
+                .max(
+                        Comparator.comparingDouble(
+                                (ThresholdResult r) ->
+                                        r.metrics().f2()
+                        )
+                        .thenComparingDouble(
+                                r -> r.metrics().recall()
+                        )
+                )
+
+                .orElseThrow();
+    }
+
+
+    // ==========================================
+    // TOP-K EVALUATION
+    // ==========================================
+
+    private static TopKResult evaluateTopK(
+            int fold,
+            double[] scores,
+            int[] labels,
+            double percentage
+    ) {
+
+        Integer[] order =
+                rankScores(scores);
+
+        int totalCustomers =
+                scores.length;
+
+        int totalFraud = 0;
+
+        for (int label : labels) {
+
+            if (label == 1) {
+
+                totalFraud++;
+            }
+        }
+
+        int k = Math.max(
+                1,
+                (int) Math.round(
+                        totalCustomers * percentage
+                )
+        );
+
+        k = Math.min(k, totalCustomers);
+
+        int captured = 0;
+
+        for (int i = 0; i < k; i++) {
+
+            int index = order[i];
+
+            if (labels[index] == 1) {
+
+                captured++;
+            }
+        }
+
+        int missed =
+                totalFraud - captured;
+
+        double precision =
+                divide(captured, k);
+
+        double recall =
+                divide(captured, totalFraud);
+
+        double prevalence =
+                divide(totalFraud, totalCustomers);
+
+        double lift =
+                divide(precision, prevalence);
+
+        double workloadReduction =
+                1.0 - divide(k, totalCustomers);
+
+        return new TopKResult(
+                fold,
+                percentage,
+                totalCustomers,
+                totalFraud,
+                k,
+                captured,
+                missed,
+                precision,
+                recall,
+                lift,
+                workloadReduction
+        );
+    }
+
+
+    // ==========================================
+    // TIE-AWARE AVERAGE PRECISION
+    // ==========================================
+
+    private static double averagePrecision(
+            double[] scores,
+            int[] labels
+    ) {
+
+        Integer[] order =
+                rankScores(scores);
+
+        int positives = 0;
+
+        for (int label : labels) {
+
+            if (label == 1) {
+
+                positives++;
+            }
+        }
+
+        if (positives == 0) {
+
+            return 0.0;
+        }
+
+        int tp = 0;
+        int fp = 0;
+
+        double previousRecall = 0.0;
+
+        double ap = 0.0;
+
+        int i = 0;
+
+        while (i < order.length) {
+
+            double threshold =
+                    scores[order[i]];
+
+            while (i < order.length &&
+                    Double.compare(
+                            scores[order[i]],
+                            threshold
+                    ) == 0) {
+
+                int index = order[i];
+
+                if (labels[index] == 1) {
+
+                    tp++;
+
+                } else {
+
+                    fp++;
+                }
+
+                i++;
+            }
+
+            double precision =
+                    divide(tp, tp + fp);
+
+            double recall =
+                    divide(tp, positives);
+
+            ap +=
+                    (recall - previousRecall)
+                            * precision;
+
+            previousRecall = recall;
+        }
+
+        return ap;
+    }
+
+
+    // ==========================================
+    // PRINT THRESHOLD RESULTS
+    // ==========================================
+
+    private static void printThresholdResult(
+            ThresholdResult result
+    ) {
+
+        Metrics m =
+                result.metrics();
+
+        System.out.printf(
+                Locale.ROOT,
+                "Threshold: %.10f%n",
+                result.threshold()
+        );
+
+        System.out.printf(
+                Locale.ROOT,
+                "Accuracy: %.4f%n",
+                m.accuracy()
+        );
+
+        System.out.printf(
+                Locale.ROOT,
+                "Precision: %.4f%n",
+                m.precision()
+        );
+
+        System.out.printf(
+                Locale.ROOT,
+                "Recall: %.4f%n",
+                m.recall()
+        );
+
+        System.out.printf(
+                Locale.ROOT,
+                "F1-score: %.4f%n",
+                m.f1()
+        );
+
+        System.out.printf(
+                Locale.ROOT,
+                "F2-score: %.4f%n",
+                m.f2()
+        );
+
+        System.out.printf(
+                Locale.ROOT,
+                "False Positive Rate: %.4f%n",
+                m.fpr()
+        );
+
+        System.out.printf(
+                Locale.ROOT,
+                "Shortlist rate: %.2f%%%n",
+                m.shortlistRate() * 100
+        );
+
+        System.out.printf(
+                Locale.ROOT,
+                "LSTM workload reduction: %.2f%%%n",
+                m.workloadReduction() * 100
+        );
+
+        System.out.println(
+                "Customers shortlisted: "
+                        + (m.tp() + m.fp())
+        );
+
+        System.out.println(
+                "Theft cases captured: " + m.tp()
+        );
+
+        System.out.println(
+                "Theft cases missed: " + m.fn()
+        );
+
+        System.out.println("Confusion matrix:");
+
+        System.out.println(
+                "TN = " + m.tn()
+                        + " | FP = " + m.fp()
+        );
+
+        System.out.println(
+                "FN = " + m.fn()
+                        + " | TP = " + m.tp()
+        );
+    }
+
+
+    // ==========================================
+    // PRINT TOP-K SUMMARY
+    // ==========================================
+
+    private static void printTopKSummary(
+            List<TopKResult> results
+    ) {
+
+        System.out.println("\n======================================");
+        System.out.println("MEAN TOP-K PERFORMANCE");
+        System.out.println("======================================");
+
+        for (double percentage : TOP_PERCENTAGES) {
+
+            List<TopKResult> group =
+                    results.stream()
+
+                            .filter(
+                                    r -> Double.compare(
+                                            r.percentage(),
+                                            percentage
+                                    ) == 0
+                            )
+
+                            .toList();
+
+            List<Double> precisions =
+                    group.stream()
+                            .map(TopKResult::precision)
+                            .toList();
+
+            List<Double> recalls =
+                    group.stream()
+                            .map(TopKResult::recall)
+                            .toList();
+
+            List<Double> lifts =
+                    group.stream()
+                            .map(TopKResult::lift)
+                            .toList();
+
+            List<Double> reductions =
+                    group.stream()
+                            .map(TopKResult::workloadReduction)
+                            .toList();
+
+            System.out.printf(
+                    Locale.ROOT,
+                    "%nTOP %.0f%%%n",
+                    percentage * 100
+            );
+
+            System.out.printf(
+                    Locale.ROOT,
+                    "Precision@K: %.4f +/- %.4f%n",
+                    mean(precisions),
+                    standardDeviation(precisions)
+            );
+
+            System.out.printf(
+                    Locale.ROOT,
+                    "Recall@K: %.4f +/- %.4f%n",
+                    mean(recalls),
+                    standardDeviation(recalls)
+            );
+
+            System.out.printf(
+                    Locale.ROOT,
+                    "Lift@K: %.4f +/- %.4f%n",
+                    mean(lifts),
+                    standardDeviation(lifts)
+            );
+
+            System.out.printf(
+                    Locale.ROOT,
+                    "Workload reduction: %.2f%%%n",
+                    mean(reductions) * 100
+            );
+        }
+    }
+
+
+    // ==========================================
+    // SAVE COMPLETE THRESHOLD SWEEP
+    // ==========================================
+
+    private static void saveThresholdSweep(
+            List<ThresholdResult> results
+    ) throws Exception {
+
+        try (BufferedWriter writer =
+                     Files.newBufferedWriter(
+                             OUTPUT_DIR.resolve(
+                                     "threshold_sweep.csv"
+                             ),
+                             StandardCharsets.UTF_8
+                     )) {
+
+            writer.write(
+                    "threshold,tn,fp,fn,tp,"
+                            + "accuracy,precision,recall,"
+                            + "f1,f2,fpr,shortlist_rate,"
+                            + "workload_reduction\n"
+            );
+
+            for (ThresholdResult result : results) {
+
+                Metrics m =
+                        result.metrics();
+
+                writer.write(
+                        String.format(
+                                Locale.ROOT,
+
+                                "%.17g,%d,%d,%d,%d,"
+                                        + "%.8f,%.8f,%.8f,"
+                                        + "%.8f,%.8f,%.8f,"
+                                        + "%.8f,%.8f%n",
+
+                                result.threshold(),
+                                m.tn(),
+                                m.fp(),
+                                m.fn(),
+                                m.tp(),
+                                m.accuracy(),
+                                m.precision(),
+                                m.recall(),
+                                m.f1(),
+                                m.f2(),
+                                m.fpr(),
+                                m.shortlistRate(),
+                                m.workloadReduction()
+                        )
+                );
+            }
+        }
+    }
+
+
+    // ==========================================
+    // SAVE OPTIMIZED THRESHOLD CANDIDATES
+    // ==========================================
+
+    private static void saveThresholdCandidates(
+            List<ThresholdResult> candidates,
+            List<String> names
+    ) throws Exception {
+
+        try (BufferedWriter writer =
+                     Files.newBufferedWriter(
+                             OUTPUT_DIR.resolve(
+                                     "threshold_candidates.csv"
+                             ),
+                             StandardCharsets.UTF_8
+                     )) {
+
+            writer.write(
+                    "method,threshold,accuracy,precision,"
+                            + "recall,f1,f2,fpr,shortlist_rate,"
+                            + "workload_reduction,"
+                            + "tn,fp,fn,tp\n"
+            );
+
+            for (int i = 0; i < candidates.size(); i++) {
+
+                ThresholdResult result =
+                        candidates.get(i);
+
+                Metrics m =
+                        result.metrics();
+
+                writer.write(
+                        String.format(
+                                Locale.ROOT,
+
+                                "%s,%.17g,%.8f,%.8f,"
+                                        + "%.8f,%.8f,%.8f,"
+                                        + "%.8f,%.8f,%.8f,"
+                                        + "%d,%d,%d,%d%n",
+
+                                names.get(i),
+                                result.threshold(),
+                                m.accuracy(),
+                                m.precision(),
+                                m.recall(),
+                                m.f1(),
+                                m.f2(),
+                                m.fpr(),
+                                m.shortlistRate(),
+                                m.workloadReduction(),
+                                m.tn(),
+                                m.fp(),
+                                m.fn(),
+                                m.tp()
+                        )
+                );
+            }
+        }
+    }
+
+
+    // ==========================================
+    // SAVE OUT-OF-FOLD PREDICTIONS
+    // ==========================================
+
+    private static void saveOOFPredictions(
+            List<ValidationPrediction> predictions
+    ) throws Exception {
+
+        try (BufferedWriter writer =
+                     Files.newBufferedWriter(
+                             OUTPUT_DIR.resolve(
+                                     "oof_predictions.csv"
+                             ),
+                             StandardCharsets.UTF_8
+                     )) {
+
+            writer.write(
+                    "fold,actual_label,theft_score\n"
+            );
+
+            for (ValidationPrediction p : predictions) {
+
+                writer.write(
+                        String.format(
+                                Locale.ROOT,
+                                "%d,%d,%.17g%n",
+
+                                p.fold(),
+                                p.actual(),
+                                p.score()
+                        )
+                );
+            }
+        }
+    }
+
+
+    // ==========================================
+    // SAVE TOP-K RESULTS PER FOLD
+    // ==========================================
+
+    private static void saveTopKResults(
+            List<TopKResult> results
+    ) throws Exception {
+
+        try (BufferedWriter writer =
+                     Files.newBufferedWriter(
+                             OUTPUT_DIR.resolve(
+                                     "topk_per_fold.csv"
+                             ),
+                             StandardCharsets.UTF_8
+                     )) {
+
+            writer.write(
+                    "fold,top_percentage,total_customers,"
+                            + "total_fraud,k,captured,missed,"
+                            + "precision_at_k,recall_at_k,"
+                            + "lift_at_k,workload_reduction\n"
+            );
+
+            for (TopKResult r : results) {
+
+                writer.write(
+                        String.format(
+                                Locale.ROOT,
+
+                                "%d,%.2f,%d,%d,%d,%d,%d,"
+                                        + "%.8f,%.8f,%.8f,%.8f%n",
+
+                                r.fold(),
+                                r.percentage() * 100,
+                                r.totalCustomers(),
+                                r.totalFraud(),
+                                r.k(),
+                                r.captured(),
+                                r.missed(),
+                                r.precision(),
+                                r.recall(),
+                                r.lift(),
+                                r.workloadReduction()
+                        )
+                );
+            }
+        }
+    }
+
+
+    // ==========================================
+    // SAVE TOP-K CROSS-VALIDATION SUMMARY
+    // ==========================================
+
+    private static void saveTopKSummary(
+            List<TopKResult> results
+    ) throws Exception {
+
+        try (BufferedWriter writer =
+                     Files.newBufferedWriter(
+                             OUTPUT_DIR.resolve(
+                                     "topk_summary.csv"
+                             ),
+                             StandardCharsets.UTF_8
+                     )) {
+
+            writer.write(
+                    "top_percentage,"
+                            + "mean_precision,std_precision,"
+                            + "mean_recall,std_recall,"
+                            + "mean_lift,std_lift,"
+                            + "mean_workload_reduction,"
+                            + "std_workload_reduction\n"
+            );
+
+            for (double percentage : TOP_PERCENTAGES) {
+
+                List<TopKResult> group =
+                        results.stream()
+
+                                .filter(
+                                        r -> Double.compare(
+                                                r.percentage(),
+                                                percentage
+                                        ) == 0
+                                )
+
+                                .toList();
+
+                List<Double> precisions =
+                        group.stream()
+                                .map(TopKResult::precision)
+                                .toList();
+
+                List<Double> recalls =
+                        group.stream()
+                                .map(TopKResult::recall)
+                                .toList();
+
+                List<Double> lifts =
+                        group.stream()
+                                .map(TopKResult::lift)
+                                .toList();
+
+                List<Double> reductions =
+                        group.stream()
+                                .map(TopKResult::workloadReduction)
+                                .toList();
+
+                writer.write(
+                        String.format(
+                                Locale.ROOT,
+
+                                "%.2f,%.8f,%.8f,%.8f,%.8f,"
+                                        + "%.8f,%.8f,%.8f,%.8f%n",
+
+                                percentage * 100,
+
+                                mean(precisions),
+                                standardDeviation(precisions),
+
+                                mean(recalls),
+                                standardDeviation(recalls),
+
+                                mean(lifts),
+                                standardDeviation(lifts),
+
+                                mean(reductions),
+                                standardDeviation(reductions)
+                        )
+                );
+            }
+        }
+    }
+
+
+    // ==========================================
+    // SAVE FOLD SUMMARY
+    // ==========================================
+
+    private static void saveFoldSummary(
+            List<Double> averagePrecisions,
+            List<Double> trainingTimes,
+            List<Double> inferenceTimes
+    ) throws Exception {
+
+        try (BufferedWriter writer =
+                     Files.newBufferedWriter(
+                             OUTPUT_DIR.resolve(
+                                     "fold_summary.csv"
+                             ),
+                             StandardCharsets.UTF_8
+                     )) {
+
+            writer.write(
+                    "fold,average_precision,"
+                            + "training_seconds,inference_seconds\n"
+            );
+
+            for (int i = 0; i < averagePrecisions.size(); i++) {
+
+                writer.write(
+                        String.format(
+                                Locale.ROOT,
+                                "%d,%.8f,%.8f,%.8f%n",
+
+                                i,
+                                averagePrecisions.get(i),
+                                trainingTimes.get(i),
+                                inferenceTimes.get(i)
+                        )
+                );
+            }
+        }
+    }
+
+
+    // ==========================================
+    // SAFE DIVISION
+    // ==========================================
+
     private static double divide(
             double numerator,
-            double denominator) {
+            double denominator
+    ) {
 
-        return denominator == 0
+        return denominator == 0.0
+
                 ? 0.0
+
                 : numerator / denominator;
     }
 
-    // Calculate arithmetic mean
-    private static double mean(List<Double> values) {
+
+    // ==========================================
+    // MEAN
+    // ==========================================
+
+    private static double mean(
+            List<Double> values
+    ) {
 
         return values.stream()
+
                 .mapToDouble(Double::doubleValue)
+
                 .average()
+
                 .orElse(0.0);
+    }
+
+
+    // ==========================================
+    // SAMPLE STANDARD DEVIATION
+    // ==========================================
+
+    private static double standardDeviation(
+            List<Double> values
+    ) {
+
+        if (values.size() <= 1) {
+
+            return 0.0;
+        }
+
+        double average =
+                mean(values);
+
+        double sum = 0.0;
+
+        for (double value : values) {
+
+            double difference =
+                    value - average;
+
+            sum += difference * difference;
+        }
+
+        return Math.sqrt(
+                sum / (values.size() - 1)
+        );
     }
 }
