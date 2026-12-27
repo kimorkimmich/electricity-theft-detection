@@ -424,7 +424,6 @@ public class XGBoostShortlistEvaluator {
         System.out.printf(
                 "Precision: %.4f%n",
                 r.precision());
-git restore --staged src/main/java/com/electricitytheft/App.java
         System.out.printf(
                 "Overall recall: %.4f%n",
                 r.recall());
