@@ -1,8 +1,10 @@
 package com.electricitytheft;
 
 import java.io.BufferedWriter;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.*;
 
 import ml.dmlc.xgboost4j.java.Booster;
@@ -17,9 +19,6 @@ public class XGBoostTuner {
 
     private static final int NUM_FEATURES =
             XGBoostDataLoader.FEATURE_NAMES.length;
-
-    private static final Path OUTPUT_DIR =
-            Path.of("results", "hyperparameter_tuning");
 
     // Hyperparameter search space
 
@@ -103,8 +102,6 @@ public class XGBoostTuner {
 
         Locale.setDefault(Locale.US);
 
-        Files.createDirectories(OUTPUT_DIR);
-
         System.out.println(
                 "========================================");
         System.out.println(
@@ -112,26 +109,13 @@ public class XGBoostTuner {
         System.out.println(
                 "========================================");
 
-        List<XGBoostDataLoader.Consumer> consumers =
-                XGBoostDataLoader.load();
-
+        DevelopmentDataAccess access = DevelopmentDataAccess.open();
         List<XGBoostDataLoader.Consumer> development =
-                new ArrayList<>();
-
-        int holdoutCount = 0;
-
-        for (XGBoostDataLoader.Consumer consumer : consumers) {
-
-            if (consumer.development) {
-                development.add(consumer);
-            } else {
-                holdoutCount++;
-            }
-        }
+                XGBoostDataLoader.loadDevelopment(access);
+        Path outputDir = access.newRun("hyperparameter_tuning");
 
         System.out.println("Features: " + NUM_FEATURES);
         System.out.println("Development: " + development.size());
-        System.out.println("Excluded holdout: " + holdoutCount);
         System.out.println("Trials: " + NUM_TRIALS);
         System.out.println("Folds: " + NUM_FOLDS);
 
@@ -150,7 +134,8 @@ public class XGBoostTuner {
         long searchStart = System.nanoTime();
 
         try (BufferedWriter writer = Files.newBufferedWriter(
-                OUTPUT_DIR.resolve("all_trials.csv"))) {
+                outputDir.resolve("all_trials.csv"),
+                             StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)) {
 
             writer.write(csvHeader());
             writer.newLine();
@@ -206,11 +191,11 @@ public class XGBoostTuner {
                                         TrialResult::reduction95)
                                         .reversed()));
 
-        writeRankedResults(results);
+        writeRankedResults(outputDir, results);
 
         TrialResult best = results.get(0);
 
-        writeBestConfiguration(best);
+        writeBestConfiguration(outputDir, best);
 
         printTopResults(results);
 
@@ -227,7 +212,7 @@ public class XGBoostTuner {
 
         System.out.println(
                 "Results saved to: "
-                        + OUTPUT_DIR.toAbsolutePath());
+                        + outputDir.toAbsolutePath());
     }
 
     // --------------------------------------------------
@@ -888,13 +873,15 @@ public class XGBoostTuner {
     }
 
     private static void writeRankedResults(
+            Path outputDir,
             List<TrialResult> results)
             throws Exception {
 
         try (BufferedWriter writer =
                      Files.newBufferedWriter(
-                             OUTPUT_DIR.resolve(
-                                     "ranked_trials.csv"))) {
+                             outputDir.resolve(
+                                     "ranked_trials.csv"),
+                             StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)) {
 
             writer.write("rank," + csvHeader());
             writer.newLine();
@@ -910,13 +897,15 @@ public class XGBoostTuner {
     }
 
     private static void writeBestConfiguration(
+            Path outputDir,
             TrialResult best)
             throws Exception {
 
         try (BufferedWriter writer =
                      Files.newBufferedWriter(
-                             OUTPUT_DIR.resolve(
-                                     "best_configuration.csv"))) {
+                             outputDir.resolve(
+                                     "best_configuration.csv"),
+                             StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)) {
 
             writer.write(csvHeader());
             writer.newLine();

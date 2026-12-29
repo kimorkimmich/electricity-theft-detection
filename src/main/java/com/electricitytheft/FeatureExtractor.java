@@ -6,6 +6,7 @@ import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.YearMonth;
@@ -37,34 +38,28 @@ public final class FeatureExtractor {
 
     private record DatedColumn(String name, LocalDate day) {}
 
-    public static Path extract(Path input, Path output) throws IOException {
-        return extract(input, output, "M/d/uuuu");
+    public static Path extract(DevelopmentDataAccess access, PreprocessingVariant variant)
+            throws IOException {
+        if (variant == null) throw new IllegalArgumentException("Choose CAPPED or UNCAPPED.");
+        Path source = access.input(variant.inputName());
+        Path destination = access.output(variant.featureName());
+        Path staged = access.newRun("extract").resolve(variant.featureName() + ".partial");
+        writeFeatures(access, source, staged);
+        return Files.move(staged, destination);
     }
 
-    /** Date format must match the format passed to DataCleaner. */
-    public static Path extract(Path input, Path output, String datePattern) throws IOException {
-        Path source = input.toAbsolutePath().normalize();
-        Path destination = output.toAbsolutePath().normalize();
-        if (!Files.isRegularFile(source))
-            throw new IOException("Cleaned dataset does not exist: " + source);
-        if (source.equals(destination))
-            throw new IOException("Input and output paths must differ.");
-
-        final DateTimeFormatter dateFormat;
-        try {
-            dateFormat = DateTimeFormatter.ofPattern(datePattern, Locale.US)
-                    .withResolverStyle(ResolverStyle.STRICT);
-        } catch (IllegalArgumentException e) {
-            throw new IOException("Invalid date pattern: " + datePattern, e);
-        }
-
-        Files.createDirectories(destination.getParent());
+    private static void writeFeatures(DevelopmentDataAccess access, Path source, Path destination)
+            throws IOException {
+        String datePattern = "M/d/uuuu";
+        DateTimeFormatter dateFormat = DateTimeFormatter.ofPattern(datePattern, Locale.US)
+                .withResolverStyle(ResolverStyle.STRICT);
         CSVFormat csvFormat = CSVFormat.DEFAULT;
 
         try (Reader reader = Files.newBufferedReader(source, StandardCharsets.UTF_8);
              CSVParser parser = csvFormat.builder()
                      .setHeader().setSkipHeaderRecord(true).get().parse(reader);
-             Writer writer = Files.newBufferedWriter(destination, StandardCharsets.UTF_8);
+             Writer writer = Files.newBufferedWriter(destination, StandardCharsets.UTF_8,
+                     StandardOpenOption.CREATE_NEW);
              CSVPrinter csv = new CSVPrinter(writer, csvFormat)) {
 
             Map<String, Integer> columns = parser.getHeaderMap();
@@ -128,6 +123,11 @@ public final class FeatureExtractor {
                 String flag = row.get("FLAG").trim();
                 if (id.isEmpty() || !(flag.equals("0") || flag.equals("1")))
                     throw new IOException("Invalid consumer or fraud label at row " + row.getRecordNumber());
+                var assignment = access.assignments().get(id);
+                if (assignment == null || assignment.label() != Integer.parseInt(flag)) {
+                    throw new IOException("Consumer or label differs from the frozen development split.");
+                }
+
                 if (!seenConsumers.add(id))
                     throw new IOException("Duplicate consumer ID in cleaned dataset: " + id);
 
@@ -156,10 +156,10 @@ public final class FeatureExtractor {
                 if (processed % 5000 == 0)
                     System.out.printf(Locale.US, "Processed %,d consumers%n", processed);
             }
-            System.out.printf(Locale.US, "Completed %,d consumers; wrote %s%n",
-                    processed, destination);
+            if (processed != access.assignments().size()) {
+                throw new IOException("Incomplete development feature cohort.");
+            }
         }
-        return destination;
     }
 
     // Package-private for testing. Feature order must match the CSV header above.
@@ -322,18 +322,8 @@ public final class FeatureExtractor {
         return sorted[lo] + part * (sorted[hi] - sorted[lo]);
     }
 
-    public static void main(String[] args) {
-        Path input = Path.of(args.length > 0 ? args[0] : "dataset/sgcc_cleaned_uncapped.csv");
-        Path output = Path.of(args.length > 1 ? args[1] : "dataset/sgcc_features.csv");
-        String format = args.length > 2 ? args[2] : "M/d/uuuu";
-        try {
-            System.out.println("FEATURE EXTRACTION — 17 FEATURES");
-            extract(input, output, format);
-            System.out.println("Feature extraction completed successfully.");
-        } catch (IOException e) {
-            System.err.println("Feature extraction failed: " + e.getMessage());
-            e.printStackTrace();
-            System.exit(1);
-        }
+    public static void main(String[] args) throws IOException {
+        PreprocessingVariant variant = PreprocessingVariant.fromArgs(args);
+        extract(DevelopmentDataAccess.open(), variant);
     }
 }

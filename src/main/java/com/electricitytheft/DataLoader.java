@@ -27,7 +27,7 @@ public class DataLoader {
 
         try (
             Reader reader = Files.newBufferedReader(
-                    filePath, StandardCharsets.UTF_8);
+                    DevelopmentDataAccess.open().verifyInput(filePath), StandardCharsets.UTF_8);
 
             CSVParser parser =
                     CSVFormat.DEFAULT.parse(reader)

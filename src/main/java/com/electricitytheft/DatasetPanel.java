@@ -10,7 +10,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -105,16 +104,7 @@ public class DatasetPanel extends JPanel {
         add(scrollPane, BorderLayout.CENTER);
         add(statusLabel, BorderLayout.SOUTH);
 
-        // Automatically attempt to load the default CSV.
-        Path defaultFile = Paths.get("dataset", "sgcc_cleaned.csv");
-
-        if (Files.isRegularFile(defaultFile)) {
-            loadFile(defaultFile);
-        } else {
-            statusLabel.setText(
-                    "Select your CSV using the Load CSV button."
-            );
-        }
+        statusLabel.setText("Select a verified development CSV using Load CSV.");
     }
 
     private void chooseFile() {
@@ -137,7 +127,7 @@ public class DatasetPanel extends JPanel {
         int previewRows = 0;
 
         try (BufferedReader reader = Files.newBufferedReader(
-                file, StandardCharsets.UTF_8)) {
+                DevelopmentDataAccess.open().verifyInput(file), StandardCharsets.UTF_8)) {
 
             String headerLine = reader.readLine();
 

@@ -1,4 +1,3 @@
-
 package com.electricitytheft;
 
 import java.io.IOException;
@@ -6,13 +5,10 @@ import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVParser;
@@ -40,186 +36,95 @@ public class XGBoostDataLoader {
         "LONGEST_LOW_CONSUMPTION_STREAK"
     };
 
-    private static final Path FEATURES_PATH =
-            Paths.get("dataset", "sgcc_features.csv");
-
-    private static final Path SPLITS_PATH =
-            Paths.get("dataset", "sgcc_split_assignments.csv");
-
     public static class Consumer {
         public final String consumerId;
         public final int label;
         public final float[] features;
-        public final boolean development;
         public final int fold;
 
         public Consumer(String consumerId, int label,
-                        float[] features, boolean development,
-                        int fold) {
+                        float[] features, int fold) {
             this.consumerId = consumerId;
             this.label = label;
             this.features = features;
-            this.development = development;
             this.fold = fold;
         }
     }
 
-    private static class SplitInfo {
-        final int label;
-        final boolean development;
-        final int fold;
+    record Prediction(String consumerId, int fold, int label, double score) {}
 
-        SplitInfo(int label, boolean development, int fold) {
-            this.label = label;
-            this.development = development;
-            this.fold = fold;
-        }
+    public static List<Consumer> loadDevelopment() throws IOException {
+        return loadDevelopment(DevelopmentDataAccess.open());
     }
 
-    public static List<Consumer> load() throws IOException {
-        if (!Files.isRegularFile(FEATURES_PATH)) {
-            throw new IOException("Missing: " + FEATURES_PATH);
-        }
-        if (!Files.isRegularFile(SPLITS_PATH)) {
-            throw new IOException("Missing: " + SPLITS_PATH);
-        }
-
-        Map<String, SplitInfo> assignments =
-                readSplitAssignments();
-
-        List<Consumer> consumers = new ArrayList<>();
-        Set<String> seenIds = new HashSet<>();
-
-        try (Reader reader = Files.newBufferedReader(
-                    FEATURES_PATH, StandardCharsets.UTF_8);
-             CSVParser parser = CSVFormat.DEFAULT.builder()
-                    .setHeader()
-                    .setSkipHeaderRecord(true)
-                    .get().parse(reader)) {
-
-            requireColumns(parser, "CONS_NO", "FLAG");
-            requireColumns(parser, FEATURE_NAMES);
-
-            for (CSVRecord record : parser) {
-                String id = record.get("CONS_NO").trim();
-
-                if (id.isEmpty() || !seenIds.add(id)) {
-                    throw new IOException(
-                            "Empty or duplicate consumer ID: " + id);
-                }
-
-                SplitInfo split = assignments.get(id);
-                if (split == null) {
-                    throw new IOException(
-                            "Missing split assignment: " + id);
-                }
-
-                int label = parseLabel(record.get("FLAG"));
-
-                if (label != split.label) {
-                    throw new IOException(
-                            "FLAG mismatch for: " + id);
-                }
-
-                float[] features =
-                        new float[FEATURE_NAMES.length];
-
-                for (int i = 0; i < FEATURE_NAMES.length; i++) {
-                    features[i] = parseFeature(
-                            record.get(FEATURE_NAMES[i]));
-                }
-
-                consumers.add(new Consumer(
-                        id, label, features,
-                        split.development, split.fold));
-            }
-        }
-
-        if (seenIds.size() != assignments.size()) {
-            throw new IOException(
-                    "Feature rows and split assignments do not match.");
-        }
-
-        System.out.println("Loaded " + consumers.size()
-                + " consumers with "
-                + FEATURE_NAMES.length + " features.");
-
-        return consumers;
-    }
-
-    private static Map<String, SplitInfo>
-            readSplitAssignments() throws IOException {
-
-        Map<String, SplitInfo> assignments = new HashMap<>();
-
-        try (Reader reader = Files.newBufferedReader(
-                    SPLITS_PATH, StandardCharsets.UTF_8);
-             CSVParser parser = CSVFormat.DEFAULT.builder()
-                    .setHeader()
-                    .setSkipHeaderRecord(true)
-                    .get().parse(reader)) {
-
-            requireColumns(parser,
-                    "CONS_NO", "FLAG", "SPLIT", "CV_FOLD");
-
-            for (CSVRecord record : parser) {
-                String id = record.get("CONS_NO").trim();
-
-                if (id.isEmpty()) {
-                    throw new IOException("Empty split ID.");
-                }
-
-                int label = parseLabel(record.get("FLAG"));
-                String split = record.get("SPLIT")
-                        .trim().toLowerCase();
-
-                boolean development = switch (split) {
-                    case "development" -> true;
-                    case "test", "holdout", "final_test" -> false;
-                    default -> throw new IOException(
-                            "Unknown split: " + split);
-                };
-
-                int fold = -1;
-                if (development) {
-                    try {
-                        fold = Integer.parseInt(
-                                record.get("CV_FOLD").trim());
-                    } catch (NumberFormatException e) {
-                        throw new IOException(
-                                "Invalid fold for: " + id, e);
+    static List<Consumer> loadDevelopment(DevelopmentDataAccess access) throws IOException {
+        List<String> header = new ArrayList<>(List.of("CONS_NO", "FLAG"));
+        header.addAll(List.of(FEATURE_NAMES));
+        return readRows(access.features(), access.assignments(), header,
+                (row, id, assignment) -> {
+                    if (parseLabel(row.get("FLAG")) != assignment.label()) {
+                        throw new IOException("Development feature label mismatch.");
                     }
-
-                    if (fold < 0 || fold >= 5) {
-                        throw new IOException(
-                                "Fold must be 0-4: " + id);
+                    float[] features = new float[FEATURE_NAMES.length];
+                    for (int i = 0; i < features.length; i++) {
+                        features[i] = parseFeature(row.get(FEATURE_NAMES[i]));
                     }
-                }
-
-                SplitInfo previous = assignments.put(
-                        id, new SplitInfo(label, development, fold));
-
-                if (previous != null) {
-                    throw new IOException(
-                            "Duplicate split ID: " + id);
-                }
-            }
-        }
-
-        return assignments;
+                    return new Consumer(id, assignment.label(), features, assignment.fold());
+                });
     }
 
-    private static void requireColumns(
-            CSVParser parser, String... names) throws IOException {
+    static List<Prediction> loadPredictions(DevelopmentDataAccess access) throws IOException {
+        return readRows(access.predictions(), access.assignments(),
+                List.of("consumer_id", "fold", "actual_label", "theft_score"),
+                (row, id, assignment) -> {
+                    int fold = Integer.parseInt(row.get("fold").trim());
+                    int label = parseLabel(row.get("actual_label"));
+                    double score = Double.parseDouble(row.get("theft_score").trim());
+                    if (fold != assignment.fold() || label != assignment.label()
+                            || !Double.isFinite(score) || score < 0 || score > 1) {
+                        throw new IOException("OOF fold, label or score invalid.");
+                    }
+                    return new Prediction(id, fold, label, score);
+                });
+    }
 
-        Map<String, Integer> headers = parser.getHeaderMap();
+    @FunctionalInterface
+    private interface RowParser<T> {
+        T parse(CSVRecord row, String id, DevelopmentDataAccess.Assignment assignment)
+                throws IOException;
+    }
 
-        for (String name : names) {
-            if (!headers.containsKey(name)) {
-                throw new IOException(
-                        "Missing CSV column: " + name);
+    // Consume each authorized assignment exactly once, regardless of CSV order.
+    private static <T> List<T> readRows(Path path,
+            Map<String, DevelopmentDataAccess.Assignment> assignments,
+            List<String> header, RowParser<T> rowParser) throws IOException {
+        var remaining = new HashMap<>(assignments);
+        List<T> rows = new ArrayList<>(remaining.size());
+        try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8);
+             CSVParser parser = CSVFormat.DEFAULT.builder().setHeader()
+                     .setSkipHeaderRecord(true).setIgnoreEmptyLines(false).get().parse(reader)) {
+            if (!parser.getHeaderNames().equals(header)) {
+                throw new IOException("Unexpected development CSV header.");
             }
+            for (CSVRecord row : parser) {
+                if (!row.isConsistent()) {
+                    throw new IOException("Malformed development row " + row.getRecordNumber());
+                }
+                String id = row.get(0).trim();
+                var assignment = remaining.remove(id);
+                if (assignment == null) {
+                    throw new IOException("Unexpected or duplicate development ID at row "
+                            + row.getRecordNumber());
+                }
+                rows.add(rowParser.parse(row, id, assignment));
+            }
+        } catch (IllegalArgumentException | java.io.UncheckedIOException e) {
+            throw new IOException("Invalid development CSV.", e);
         }
+        if (rows.isEmpty() || !remaining.isEmpty()) {
+            throw new IOException("Incomplete development CSV, missing " + remaining.size());
+        }
+        return rows;
     }
 
     private static int parseLabel(String value)

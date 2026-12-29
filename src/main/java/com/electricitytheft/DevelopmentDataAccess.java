@@ -1,0 +1,221 @@
+package com.electricitytheft;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.Reader;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import org.apache.commons.csv.CSVFormat;
+import org.apache.commons.csv.CSVParser;
+import org.apache.commons.csv.CSVRecord;
+
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+/** The trusted pin must come from outside the provisioned, read-only inputs. */
+public final class DevelopmentDataAccess {
+    static final String MANIFEST = "development_manifest.json";
+    static final String ASSIGNMENTS = "sgcc_development_assignments.csv";
+    static final String FEATURES = "sgcc_development_features.csv"; // Historical, UNVERIFIED
+    static final String OOF = "oof_predictions.csv";
+    private static final Set<String> INPUTS = Set.of(ASSIGNMENTS, FEATURES, OOF,
+            PreprocessingVariant.CAPPED.featureName(), PreprocessingVariant.UNCAPPED.featureName(),
+            "sgcc_development_capped.csv", "sgcc_development_uncapped.csv",
+            "sgcc_development_raw.csv", "cascade_predictions.csv");
+    private static final String PIN = "powerguard.development.manifestSha256";
+    public static final String HISTORICAL_PROVENANCE = "UNVERIFIED";
+
+    public record Assignment(int label, int fold) {}
+
+    private final Path root;
+    private final JsonNode hashes;
+    private final String featureFile;
+    private final Map<String, Assignment> assignments;
+
+    public static DevelopmentDataAccess open() throws IOException {
+        return new DevelopmentDataAccess(Path.of("dataset", "development"),
+                System.getProperty(PIN), 36_012);
+    }
+
+    // Package-private for isolated synthetic tests. No runtime override of population size.
+    DevelopmentDataAccess(Path directory, String pin, int population) throws IOException {
+        require(validDigest(pin), "Missing or invalid external manifest pin: " + PIN);
+        root = directory.toAbsolutePath().normalize();
+        checkDirectory(root);
+        Path manifest = regular(MANIFEST);
+        byte[] bytes = Files.readAllBytes(manifest);
+        MessageDigest digest = sha256();
+        require(HexFormat.of().formatHex(digest.digest(bytes)).equals(pin),
+                "Untrusted development manifest");
+        JsonNode doc = new ObjectMapper()
+                .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+                .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(bytes);
+        require(doc != null && doc.isObject()
+                && "development".equals(doc.path("partition").textValue())
+                && doc.path("version").isInt() && doc.path("version").intValue() == 1
+                && doc.path("expectedConsumers").isInt()
+                && doc.path("expectedConsumers").intValue() == population
+                && doc.path("foldCount").isInt() && doc.path("foldCount").intValue() == 5
+                && doc.path("featureCount").isInt() && doc.path("featureCount").intValue() == 17
+                && HISTORICAL_PROVENANCE.equals(doc.path("historicalProvenance").textValue()),
+                "Invalid development manifest metadata");
+        hashes = doc.path("sha256");
+        require(hashes.isObject(), "Missing development file fingerprints");
+        for (var entry : hashes.properties()) {
+            require(INPUTS.contains(entry.getKey()) && validDigest(entry.getValue().textValue()),
+                    "Unapproved input or invalid fingerprint");
+        }
+        String variant = doc.path("featureVariant").asText("");
+        featureFile = switch (variant) {
+            case HISTORICAL_PROVENANCE -> FEATURES;
+            case "CAPPED" -> PreprocessingVariant.CAPPED.featureName();
+            case "UNCAPPED" -> PreprocessingVariant.UNCAPPED.featureName();
+            default -> throw new IOException("Missing or invalid feature variant");
+        };
+        for (String name : List.of(FEATURES, PreprocessingVariant.CAPPED.featureName(),
+                PreprocessingVariant.UNCAPPED.featureName())) {
+            require(!hashes.has(name) || name.equals(featureFile), "Feature variant mismatch");
+        }
+        if (hashes.has(OOF)) {
+            require(hashes.has(featureFile) && hashes.has(ASSIGNMENTS)
+                    && hashes.get(featureFile).equals(doc.path("oofFeatureSha256"))
+                    && hashes.get(ASSIGNMENTS).equals(doc.path("oofAssignmentSha256")),
+                    "OOF lineage differs from active features or assignments");
+        }
+        assignments = readAssignments(input(ASSIGNMENTS), population);
+    }
+
+    public Map<String, Assignment> assignments() {
+        return assignments;
+    }
+
+    public Path features() throws IOException {
+        return input(featureFile);
+    }
+
+    public Path predictions() throws IOException {
+        features(); // Recheck the input fingerprint as well as the pinned OOF lineage.
+        return input(OOF);
+    }
+
+    public Path input(String name) throws IOException {
+        require(name != null && INPUTS.contains(name) && hashes.has(name),
+                "Unapproved or unprovisioned input");
+        Path path = regular(name);
+        MessageDigest digest = sha256();
+        try (InputStream in = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+            byte[] buffer = new byte[65536];
+            for (int n; (n = in.read(buffer)) != -1;) {
+                digest.update(buffer, 0, n);
+            }
+        }
+        require(HexFormat.of().formatHex(digest.digest()).equals(hashes.get(name).textValue()),
+                "Development input fingerprint mismatch: " + name);
+        return path;
+    }
+
+    public Path verifyInput(Path path) throws IOException {
+        require(path != null && path.getFileName() != null
+                && path.toAbsolutePath().equals(root.resolve(path.getFileName())),
+                "Input must be directly inside the development directory");
+        return input(path.getFileName().toString());
+    }
+
+    private Path regular(String name) throws IOException {
+        checkDirectory(root);
+        Path path = root.resolve(name);
+        require(Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
+                && path.toRealPath().equals(path), "Missing or linked input: " + name);
+        return path;
+    }
+
+    private static void checkDirectory(Path directory) throws IOException {
+        require(Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)
+                && directory.toRealPath().equals(directory), "Missing or redirected directory");
+        for (Path p = directory; p != null; p = p.getParent()) {
+            require(!Files.isSymbolicLink(p), "Linked directory");
+        }
+    }
+
+    private Path generated() throws IOException {
+        checkDirectory(root);
+        Path dir = root.resolve("generated");
+        if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) {
+            Files.createDirectory(dir);
+        }
+        checkDirectory(dir);
+        return dir;
+    }
+
+    /** All file writers must additionally use CREATE_NEW. */
+    public Path output(String name) throws IOException {
+        require(name != null && name.matches("[a-zA-Z0-9_-]+[.](csv|txt|json)"),
+                "Invalid generated filename");
+        Path file = generated().resolve(name);
+        require(Files.notExists(file, LinkOption.NOFOLLOW_LINKS), "Output already exists: " + name);
+        return file;
+    }
+
+    public Path newRun(String name) throws IOException {
+        require(name != null && name.matches("[a-zA-Z0-9_-]+"), "Invalid run name");
+        return Files.createTempDirectory(generated(), name + "-");
+    }
+
+    private static Map<String, Assignment> readAssignments(Path path, int population)
+            throws IOException {
+        Map<String, Assignment> records = new HashMap<>();
+        boolean[][] coverage = new boolean[5][2];
+        try (Reader reader = Files.newBufferedReader(path);
+                CSVParser csv = CSVFormat.DEFAULT.builder().setHeader()
+                        .setSkipHeaderRecord(true).get().parse(reader)) {
+            require(csv.getHeaderNames().equals(List.of("CONS_NO", "FLAG", "SPLIT", "CV_FOLD")),
+                    "Unexpected assignment header");
+            for (CSVRecord row : csv) {
+                require(row.isConsistent() && "development".equals(row.get("SPLIT")),
+                        "Invalid development assignment");
+                String id = row.get("CONS_NO").trim();
+                String label = row.get("FLAG");
+                String fold = row.get("CV_FOLD");
+                require(!id.isBlank() && label.matches("[01]") && fold.matches("[0-4]"),
+                        "Invalid assignment metadata");
+                Assignment a = new Assignment(Integer.parseInt(label), Integer.parseInt(fold));
+                require(records.putIfAbsent(id, a) == null, "Duplicate assignment");
+                coverage[a.fold()][a.label()] = true;
+            }
+        }
+        require(records.size() == population, "Incorrect development population");
+        for (boolean[] classes : coverage) {
+            require(classes[0] && classes[1], "Incomplete class coverage in development fold");
+        }
+        return Map.copyOf(records);
+    }
+
+    private static boolean validDigest(String value) {
+        return value != null && value.matches("[0-9a-f]{64}");
+    }
+
+    private static MessageDigest sha256() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException(ex);
+        }
+    }
+
+    private static void require(boolean condition, String message) throws IOException {
+        if (!condition) {
+            throw new IOException(message);
+        }
+    }
+}

@@ -1,8 +1,10 @@
 package com.electricitytheft;
 
 import java.io.BufferedWriter;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -32,9 +34,6 @@ public class XGBoostOptimizedTrainer {
 
     private static final double[] TOP_PERCENTAGES =
             {0.10, 0.15, 0.20, 0.25, 0.30};
-
-    private static final Path OUTPUT_DIR =
-            Path.of("results", "optimized_xgboost");
 
     private record Prediction(
             String consumerId,
@@ -88,24 +87,10 @@ public class XGBoostOptimizedTrainer {
 
         Locale.setDefault(Locale.US);
 
-        Files.createDirectories(OUTPUT_DIR);
-
-        List<XGBoostDataLoader.Consumer> consumers =
-                XGBoostDataLoader.load();
-
+        DevelopmentDataAccess access = DevelopmentDataAccess.open();
         List<XGBoostDataLoader.Consumer> development =
-                new ArrayList<>();
-
-        int holdoutCount = 0;
-
-        for (XGBoostDataLoader.Consumer consumer : consumers) {
-
-            if (consumer.development) {
-                development.add(consumer);
-            } else {
-                holdoutCount++;
-            }
-        }
+                XGBoostDataLoader.loadDevelopment(access);
+        Path outputDir = access.newRun("optimized_xgboost");
 
         System.out.println(
                 "========================================");
@@ -116,7 +101,6 @@ public class XGBoostOptimizedTrainer {
 
         System.out.println("Features: " + NUM_FEATURES);
         System.out.println("Development: " + development.size());
-        System.out.println("Excluded holdout: " + holdoutCount);
         System.out.println("Boosting rounds: " + BOOSTING_ROUNDS);
 
         List<Prediction> pooledPredictions =
@@ -438,21 +422,21 @@ public class XGBoostOptimizedTrainer {
         // EXPORT RESULTS
         // ----------------------------------------------
 
-        writePredictions(pooledPredictions);
+        writePredictions(outputDir, pooledPredictions);
 
-        writeThresholdSweep(sweep);
+        writeThresholdSweep(outputDir, sweep);
 
-        writeThresholdCandidates(candidates);
+        writeThresholdCandidates(outputDir, candidates);
 
-        writeTopKResults(topKResults);
+        writeTopKResults(outputDir, topKResults);
 
-        writeTopKSummary(topKResults);
+        writeTopKSummary(outputDir, topKResults);
 
-        writeFoldSummary(foldResults);
+        writeFoldSummary(outputDir, foldResults);
 
         System.out.println(
                 "\nResults saved to: "
-                        + OUTPUT_DIR.toAbsolutePath());
+                        + outputDir.toAbsolutePath());
     }
 
     // ==================================================
@@ -1093,13 +1077,15 @@ public class XGBoostOptimizedTrainer {
     // ==================================================
 
     private static void writePredictions(
+            Path outputDir,
             List<Prediction> predictions)
             throws Exception {
 
         try (BufferedWriter writer =
                      Files.newBufferedWriter(
-                             OUTPUT_DIR.resolve(
-                                     "oof_predictions.csv"))) {
+                             outputDir.resolve(
+                                     "oof_predictions.csv"),
+                             StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)) {
 
             writer.write(
                     "consumer_id,fold,actual_label,theft_score");
@@ -1125,13 +1111,15 @@ public class XGBoostOptimizedTrainer {
     // ==================================================
 
     private static void writeThresholdSweep(
+            Path outputDir,
             List<ThresholdResult> results)
             throws Exception {
 
         try (BufferedWriter writer =
                      Files.newBufferedWriter(
-                             OUTPUT_DIR.resolve(
-                                     "threshold_sweep.csv"))) {
+                             outputDir.resolve(
+                                     "threshold_sweep.csv"),
+                             StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)) {
 
             writer.write(thresholdHeader());
 
@@ -1151,13 +1139,15 @@ public class XGBoostOptimizedTrainer {
     // ==================================================
 
     private static void writeThresholdCandidates(
+            Path outputDir,
             Map<String, ThresholdResult> candidates)
             throws Exception {
 
         try (BufferedWriter writer =
                      Files.newBufferedWriter(
-                             OUTPUT_DIR.resolve(
-                                     "threshold_candidates.csv"))) {
+                             outputDir.resolve(
+                                     "threshold_candidates.csv"),
+                             StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)) {
 
             writer.write(
                     "criterion," + thresholdHeader());
@@ -1182,13 +1172,15 @@ public class XGBoostOptimizedTrainer {
     // ==================================================
 
     private static void writeTopKResults(
+            Path outputDir,
             List<TopKResult> results)
             throws Exception {
 
         try (BufferedWriter writer =
                      Files.newBufferedWriter(
-                             OUTPUT_DIR.resolve(
-                                     "topk_per_fold.csv"))) {
+                             outputDir.resolve(
+                                     "topk_per_fold.csv"),
+                             StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)) {
 
             writer.write(
                     "fold,percentage,total,k,positives,"
@@ -1228,13 +1220,15 @@ public class XGBoostOptimizedTrainer {
     // ==================================================
 
     private static void writeTopKSummary(
+            Path outputDir,
             List<TopKResult> results)
             throws Exception {
 
         try (BufferedWriter writer =
                      Files.newBufferedWriter(
-                             OUTPUT_DIR.resolve(
-                                     "topk_summary.csv"))) {
+                             outputDir.resolve(
+                                     "topk_summary.csv"),
+                             StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)) {
 
             writer.write(
                     "percentage,mean_precision,sd_precision,"
@@ -1294,13 +1288,15 @@ public class XGBoostOptimizedTrainer {
     // ==================================================
 
     private static void writeFoldSummary(
+            Path outputDir,
             List<FoldResult> results)
             throws Exception {
 
         try (BufferedWriter writer =
                      Files.newBufferedWriter(
-                             OUTPUT_DIR.resolve(
-                                     "fold_summary.csv"))) {
+                             outputDir.resolve(
+                                     "fold_summary.csv"),
+                             StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)) {
 
             writer.write(
                     "fold,average_precision,roc_auc,"

@@ -1,35 +1,21 @@
 package com.electricitytheft;
 
 import java.io.BufferedWriter;
-import java.io.Reader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
-import java.util.Set;
 
-import org.apache.commons.csv.CSVFormat;
-import org.apache.commons.csv.CSVParser;
-import org.apache.commons.csv.CSVRecord;
+import com.electricitytheft.XGBoostDataLoader.Prediction;
 
 public class XGBoostShortlistEvaluator {
 
     private static final int NUM_FOLDS = 5;
-
-    private static final Path INPUT = Path.of(
-            "results",
-            "optimized_xgboost",
-            "oof_predictions.csv"
-    );
-
-    private static final Path OUTPUT_DIR = Path.of(
-            "results",
-            "combined_shortlist"
-    );
 
     private static final double[] THRESHOLDS = {
             0.0600994974,
@@ -47,13 +33,6 @@ public class XGBoostShortlistEvaluator {
             10, 15, 20, 25, 30, 40,
             50, 60, 70, 80, 90, 100
     };
-
-    private record Prediction(
-            String consumerId,
-            int fold,
-            int label,
-            double score
-    ) {}
 
     private record Result(
             int recallTarget,
@@ -80,9 +59,9 @@ public class XGBoostShortlistEvaluator {
 
         Locale.setDefault(Locale.US);
 
-        Files.createDirectories(OUTPUT_DIR);
-
-        List<Prediction> predictions = loadPredictions();
+        DevelopmentDataAccess access = DevelopmentDataAccess.open();
+        List<Prediction> predictions = XGBoostDataLoader.loadPredictions(access);
+        Path outputDir = access.newRun("combined_shortlist");
 
         int totalFraud = countFraud(predictions);
 
@@ -143,95 +122,13 @@ public class XGBoostShortlistEvaluator {
             }
         }
 
-        writeResults(results);
+        writeResults(outputDir, results);
 
         printBestConfigurations(results);
 
         System.out.println(
                 "\nResults saved to: "
-                        + OUTPUT_DIR.toAbsolutePath());
-    }
-
-    // ==================================================
-    // LOAD EXISTING OUT-OF-FOLD PREDICTIONS
-    // ==================================================
-
-    private static List<Prediction> loadPredictions()
-            throws Exception {
-
-        List<Prediction> predictions = new ArrayList<>();
-
-        Set<String> consumerIds = new HashSet<>();
-
-        try (Reader reader = Files.newBufferedReader(INPUT);
-
-             CSVParser parser = CSVFormat.DEFAULT.builder()
-                     .setHeader()
-                     .setSkipHeaderRecord(true)
-                     .get()
-                     .parse(reader)) {
-
-            for (CSVRecord record : parser) {
-
-                String consumerId =
-                        record.get("consumer_id").trim();
-
-                int fold = Integer.parseInt(
-                        record.get("fold"));
-
-                int label = Integer.parseInt(
-                        record.get("actual_label"));
-
-                double score = Double.parseDouble(
-                        record.get("theft_score"));
-
-                if (consumerId.isEmpty()) {
-
-                    throw new IllegalStateException(
-                            "Empty consumer ID");
-                }
-
-                if (!consumerIds.add(consumerId)) {
-
-                    throw new IllegalStateException(
-                            "Duplicate consumer: " + consumerId);
-                }
-
-                if (fold < 0 || fold >= NUM_FOLDS) {
-
-                    throw new IllegalStateException(
-                            "Invalid fold: " + fold);
-                }
-
-                if (label != 0 && label != 1) {
-
-                    throw new IllegalStateException(
-                            "Invalid label: " + label);
-                }
-
-                if (!Double.isFinite(score)
-                        || score < 0 || score > 1) {
-
-                    throw new IllegalStateException(
-                            "Invalid score: " + score);
-                }
-
-                predictions.add(new Prediction(
-                        consumerId,
-                        fold,
-                        label,
-                        score
-                ));
-            }
-        }
-
-        if (predictions.isEmpty()) {
-
-            throw new IllegalStateException(
-                    "No predictions loaded");
-        }
-
-        return predictions;
+                        + outputDir.toAbsolutePath());
     }
 
     // ==================================================
@@ -538,13 +435,15 @@ public class XGBoostShortlistEvaluator {
     // ==================================================
 
     private static void writeResults(
+            Path outputDir,
             List<Result> results) throws Exception {
 
-        Path output = OUTPUT_DIR.resolve(
+        Path output = outputDir.resolve(
                 "threshold_topk_results.csv");
 
         try (BufferedWriter writer =
-                     Files.newBufferedWriter(output)) {
+                     Files.newBufferedWriter(output,
+                             StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)) {
 
             writer.write(
                     "initial_recall_target,threshold,"

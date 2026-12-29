@@ -6,7 +6,7 @@ import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.LocalDate;
@@ -64,55 +64,42 @@ public final class DataCleaner {
         }
     }
 
-    /** Default date format is month/day/year, e.g. 1/31/2014. */
-    public static CleaningResult clean(Path input, Path outputDirectory) throws IOException {
-        return clean(input, outputDirectory, "M/d/uuuu");
-    }
-
-    /** Supply the exact date-header format if the source CSV uses a different convention. */
-    public static CleaningResult clean(Path input, Path outputDirectory, String datePattern)
-            throws IOException {
-        if (!Files.isRegularFile(input))
-            throw new IOException("Raw SGCC file not found: " + input);
-
-        DateTimeFormatter formatter;
-        try {
-            formatter = DateTimeFormatter.ofPattern(datePattern, Locale.US)
-                    .withResolverStyle(ResolverStyle.STRICT);
-        } catch (IllegalArgumentException ex) {
-            throw new IOException("Invalid date format pattern: " + datePattern, ex);
-        }
-
-        Files.createDirectories(outputDirectory);
+    public static CleaningResult clean(DevelopmentDataAccess access) throws IOException {
+        Path input = access.input("sgcc_development_raw.csv");
+        String datePattern = "M/d/uuuu";
+        DateTimeFormatter formatter = DateTimeFormatter.ofPattern(datePattern, Locale.US)
+                .withResolverStyle(ResolverStyle.STRICT);
         CleaningResult stats = new CleaningResult();
-        stats.input = input.toAbsolutePath().normalize();
-        stats.cleaned = outputDirectory.resolve("sgcc_cleaned.csv").toAbsolutePath().normalize();
-        stats.uncapped = outputDirectory.resolve("sgcc_cleaned_uncapped.csv").toAbsolutePath().normalize();
-        stats.noOutliers = outputDirectory.resolve("sgcc_no_outliers.csv").toAbsolutePath().normalize();
-        stats.report = outputDirectory.resolve("cleaning_report.txt").toAbsolutePath().normalize();
-        stats.log = outputDirectory.resolve("cleaning_changes.csv").toAbsolutePath().normalize();
-        stats.duplicateConflicts = outputDirectory.resolve("duplicate_conflicts.csv").toAbsolutePath().normalize();
-
-        for (Path target : new Path[] { stats.cleaned, stats.uncapped, stats.noOutliers,
-                stats.report, stats.log, stats.duplicateConflicts }) {
-            if (stats.input.equals(target))
-                throw new IOException("Input file must not be used as an output: " + target);
-        }
+        stats.input = input;
+        Path work = access.newRun("cleaning");
+        Path complete = work.resolve("complete");
+        Path pending = Files.createDirectory(work.resolve("pending"));
+        stats.cleaned = complete.resolve(PreprocessingVariant.CAPPED.inputName());
+        stats.uncapped = complete.resolve(PreprocessingVariant.UNCAPPED.inputName());
+        stats.noOutliers = complete.resolve("sgcc_development_no_outliers.csv");
+        stats.report = complete.resolve("cleaning_report.txt");
+        stats.log = complete.resolve("cleaning_changes.csv");
+        stats.duplicateConflicts = complete.resolve("duplicate_conflicts.csv");
 
         CSVFormat fmt = CSVFormat.DEFAULT.builder().setIgnoreEmptyLines(true).get();
         Map<String, ConsumerSignature> seen = new HashMap<>();
 
         try (Reader reader = Files.newBufferedReader(input, StandardCharsets.UTF_8);
              CSVParser parser = fmt.parse(reader);
-             Writer cappedOut = Files.newBufferedWriter(stats.cleaned, StandardCharsets.UTF_8);
+             Writer cappedOut = Files.newBufferedWriter(pending.resolve(stats.cleaned.getFileName()), StandardCharsets.UTF_8,
+                     StandardOpenOption.CREATE_NEW);
              CSVPrinter cappedPrinter = new CSVPrinter(cappedOut, fmt);
-             Writer uncappedOut = Files.newBufferedWriter(stats.uncapped, StandardCharsets.UTF_8);
+             Writer uncappedOut = Files.newBufferedWriter(pending.resolve(stats.uncapped.getFileName()), StandardCharsets.UTF_8,
+                     StandardOpenOption.CREATE_NEW);
              CSVPrinter uncappedPrinter = new CSVPrinter(uncappedOut, fmt);
-             Writer noOutlierOut = Files.newBufferedWriter(stats.noOutliers, StandardCharsets.UTF_8);
+             Writer noOutlierOut = Files.newBufferedWriter(pending.resolve(stats.noOutliers.getFileName()), StandardCharsets.UTF_8,
+                     StandardOpenOption.CREATE_NEW);
              CSVPrinter noOutlierPrinter = new CSVPrinter(noOutlierOut, fmt);
-             Writer logOut = Files.newBufferedWriter(stats.log, StandardCharsets.UTF_8);
+             Writer logOut = Files.newBufferedWriter(pending.resolve(stats.log.getFileName()), StandardCharsets.UTF_8,
+                     StandardOpenOption.CREATE_NEW);
              CSVPrinter log = new CSVPrinter(logOut, fmt);
-             Writer conflictsOut = Files.newBufferedWriter(stats.duplicateConflicts, StandardCharsets.UTF_8);
+             Writer conflictsOut = Files.newBufferedWriter(pending.resolve(stats.duplicateConflicts.getFileName()), StandardCharsets.UTF_8,
+                     StandardOpenOption.CREATE_NEW);
              CSVPrinter conflicts = new CSVPrinter(conflictsOut, fmt)) {
 
             Iterator<CSVRecord> it = parser.iterator();
@@ -177,6 +164,11 @@ public final class DataCleaner {
                 if (id.isBlank() || !(flag.equals("0") || flag.equals("1"))) {
                     stats.removedMetadata++;
                     continue;
+                }
+
+                var assignment = access.assignments().get(id);
+                if (assignment == null || assignment.label() != Integer.parseInt(flag)) {
+                    throw new IOException("Consumer or label differs from the frozen development split.");
                 }
 
                 // Compare duplicates against the first retained original row (not its cleaned version).
@@ -296,6 +288,9 @@ public final class DataCleaner {
             }
         }
 
+        if (stats.retainedRows != access.assignments().size()) {
+            throw new IOException("Incomplete development cleaning cohort.");
+        }
         List<String> report = Arrays.asList(
                 "SGCC DATA CLEANING REPORT", "========================",
                 "Input: " + stats.input,
@@ -330,7 +325,9 @@ public final class DataCleaner {
                 "The no-outlier CSV excludes whole consumers having at least one high spike.",
                 "No normalization or class balancing applied. Raw input remains unchanged.",
                 "Missing/invalid counts may include subsequently removed all-empty rows.");
-        Files.write(stats.report, report, StandardCharsets.UTF_8);
+        Files.write(pending.resolve(stats.report.getFileName()), report,
+                StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW);
+        Files.move(pending, complete);
         return stats;
     }
 
@@ -351,10 +348,8 @@ public final class DataCleaner {
     }
 
     public static void main(String[] args) throws Exception {
-        Path input = Paths.get(args.length > 0 ? args[0] : "dataset/data set.csv");
-        Path output = Paths.get(args.length > 1 ? args[1] : "dataset");
-        String datePattern = args.length > 2 ? args[2] : "M/d/uuuu";
-        CleaningResult result = clean(input, output, datePattern);
+        if (args.length != 0) throw new IllegalArgumentException("DataCleaner accepts no paths.");
+        CleaningResult result = clean(DevelopmentDataAccess.open());
         System.out.println(result.summary());
         System.out.println("Capped CSV: " + result.cleaned);
         System.out.println("Uncapped CSV: " + result.uncapped);

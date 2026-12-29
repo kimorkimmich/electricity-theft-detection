@@ -1,8 +1,10 @@
 package com.electricitytheft;
 
 import java.io.BufferedWriter;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.*;
 
 import ml.dmlc.xgboost4j.java.Booster;
@@ -20,9 +22,6 @@ public class XGBoostFeatureImportance {
     private static final int NUM_FEATURES =
             FEATURE_NAMES.length;
 
-    private static final Path OUTPUT_DIR =
-            Path.of("results", "feature_importance");
-
     private record FeatureResult(
             String name,
             double meanGain,
@@ -35,24 +34,10 @@ public class XGBoostFeatureImportance {
 
         Locale.setDefault(Locale.US);
 
-        Files.createDirectories(OUTPUT_DIR);
-
-        List<XGBoostDataLoader.Consumer> consumers =
-                XGBoostDataLoader.load();
-
+        DevelopmentDataAccess access = DevelopmentDataAccess.open();
         List<XGBoostDataLoader.Consumer> development =
-                new ArrayList<>();
-
-        int holdoutCount = 0;
-
-        for (XGBoostDataLoader.Consumer consumer : consumers) {
-
-            if (consumer.development) {
-                development.add(consumer);
-            } else {
-                holdoutCount++;
-            }
-        }
+                XGBoostDataLoader.loadDevelopment(access);
+        Path outputDir = access.newRun("feature_importance");
 
         System.out.println(
                 "========================================");
@@ -63,7 +48,6 @@ public class XGBoostFeatureImportance {
 
         System.out.println("Features: " + NUM_FEATURES);
         System.out.println("Development: " + development.size());
-        System.out.println("Excluded holdout: " + holdoutCount);
 
         double[][] gain =
                 new double[NUM_FOLDS][NUM_FEATURES];
@@ -214,13 +198,13 @@ public class XGBoostFeatureImportance {
 
         printResults(results);
 
-        writeSummary(results);
+        writeSummary(outputDir, results);
 
-        writePerFoldResults(gain, weight, cover);
+        writePerFoldResults(outputDir, gain, weight, cover);
 
         System.out.println(
                 "\nResults saved to: "
-                        + OUTPUT_DIR.toAbsolutePath());
+                        + outputDir.toAbsolutePath());
     }
 
     // --------------------------------------------------
@@ -449,14 +433,16 @@ public class XGBoostFeatureImportance {
     // --------------------------------------------------
 
     private static void writeSummary(
+            Path outputDir,
             List<FeatureResult> results)
             throws Exception {
 
-        Path output = OUTPUT_DIR.resolve(
+        Path output = outputDir.resolve(
                 "feature_importance_summary.csv");
 
         try (BufferedWriter writer =
-                     Files.newBufferedWriter(output)) {
+                     Files.newBufferedWriter(output,
+                             StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)) {
 
             writer.write(
                     "rank,feature,mean_gain_percent,"
@@ -498,16 +484,18 @@ public class XGBoostFeatureImportance {
     // --------------------------------------------------
 
     private static void writePerFoldResults(
+            Path outputDir,
             double[][] gain,
             double[][] weight,
             double[][] cover)
             throws Exception {
 
-        Path output = OUTPUT_DIR.resolve(
+        Path output = outputDir.resolve(
                 "feature_importance_per_fold.csv");
 
         try (BufferedWriter writer =
-                     Files.newBufferedWriter(output)) {
+                     Files.newBufferedWriter(output,
+                             StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)) {
 
             writer.write(
                     "fold,feature,gain_percent,"

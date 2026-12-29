@@ -13,14 +13,13 @@ import java.awt.GridLayout;
 import java.awt.event.ActionListener;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
-import java.io.File;
 import java.io.IOException;
 import java.io.Reader;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -34,7 +33,6 @@ import javax.swing.BorderFactory;
 import javax.swing.Box;
 import javax.swing.BoxLayout;
 import javax.swing.JButton;
-import javax.swing.JFileChooser;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
@@ -89,7 +87,7 @@ public class App extends JFrame {
     private final JLabel fileLabel = new JLabel("No dataset selected");
 
     private final JLabel datasetSummary =
-            new JLabel("Select a raw SGCC CSV to begin.");
+            new JLabel("Choose a verified development variant to extract features.");
 
     private final JLabel inputRowsLabel = new JLabel("—");
     private final JLabel retainedRowsLabel = new JLabel("—");
@@ -134,7 +132,7 @@ public class App extends JFrame {
             "No model predictions loaded. Dataset labels are not predictions.");
 
     private final JLabel evaluationInfo = new JLabel(
-            "Evaluation unavailable: provide held-out predictions and ground-truth labels.");
+            "Evaluation unavailable: provide verified development predictions and labels.");
 
     private final JLabel overview =
             new JLabel("No analysis has been run.");
@@ -378,21 +376,24 @@ public class App extends JFrame {
     private JPanel datasetPage() {
         JPanel p = page(
                 "Dataset Management",
-                "Import raw SGCC data and prepare it for analysis.");
+                "Cleaning creates new files. Feature extraction reads only approved development inputs.");
 
         JPanel body = new JPanel();
         body.setOpaque(false);
         body.setLayout(new BoxLayout(body, BoxLayout.Y_AXIS));
 
         JPanel upload = panel();
-        upload.add(section("Import dataset"), BorderLayout.NORTH);
+        upload.add(section("Development data"), BorderLayout.NORTH);
 
         JPanel uploadLine = new JPanel(
                 new FlowLayout(FlowLayout.LEFT, 12, 8));
 
         uploadLine.setOpaque(false);
         uploadLine.add(button(
-                "Upload and process CSV", e -> chooseCsv()));
+                "Clean raw data", e -> cleanAsync()));
+        for (PreprocessingVariant variant : PreprocessingVariant.values()) {
+            uploadLine.add(button("Extract " + variant, e -> loadAsync(variant)));
+        }
         uploadLine.add(fileLabel);
 
         upload.add(uploadLine, BorderLayout.CENTER);
@@ -686,7 +687,7 @@ public class App extends JFrame {
         bottom.setOpaque(false);
 
         bottom.add(button(
-                "Import prediction CSV",
+                "Load verified development predictions",
                 e -> choosePredictions()));
 
         bottom.add(new JLabel(
@@ -768,7 +769,7 @@ public class App extends JFrame {
     private JPanel evaluationPage() {
         JPanel p = page(
                 "Model Evaluation",
-                "Scores must come from held-out ground-truth labels and real predictions.");
+                "Metrics require predictions and verified labels for all development consumers.");
 
         JPanel card = panel();
 
@@ -887,89 +888,58 @@ public class App extends JFrame {
 
     // DATASET LOADING
 
-    private void chooseCsv() {
-        JFileChooser chooser = new JFileChooser();
-
-        if (chooser.showOpenDialog(this)
-                == JFileChooser.APPROVE_OPTION) {
-
-            loadAsync(chooser.getSelectedFile().toPath());
-        }
-    }
-
-    private static final class WorkflowResult {
-        DataCleaner.CleaningResult cleaning;
-        Path features;
-        LoadResult dataset;
-    }
-
-    private void loadAsync(Path path) {
-        status.setText(
-                "Cleaning raw SGCC: "
-                        + path.getFileName()
-                        + " ... (may take a while)");
-
-        new SwingWorker<WorkflowResult, Void>() {
-
+    private void cleanAsync() {
+        status.setText("Cleaning the verified raw development dataset...");
+        new SwingWorker<DataCleaner.CleaningResult, Void>() {
             @Override
-            protected WorkflowResult doInBackground()
-                    throws Exception {
-
-                WorkflowResult result = new WorkflowResult();
-
-                Path dir = Paths.get("dataset");
-
-                result.cleaning =
-                        DataCleaner.clean(path, dir);
-
-                result.features =
-                        FeatureExtractor.extract(
-                                result.cleaning.cleaned,
-                                dir.resolve("sgcc_features.csv"));
-
-                result.dataset =
-                        parseDataset(result.features);
-
-                return result;
+            protected DataCleaner.CleaningResult doInBackground() throws IOException {
+                return DataCleaner.clean(DevelopmentDataAccess.open());
             }
 
             @Override
             protected void done() {
                 try {
-                    WorkflowResult result = get();
-
-                    applyDataset(
-                            result.features,
-                            result.dataset);
-
-                    showCleaningResults(result.cleaning);
-
-                    status.setText(
-                            "Cleaning and feature extraction complete — "
-                                    + result.cleaning.retainedRows
-                                    + " consumers retained.");
-
+                    showCleaningResults(get());
+                    status.setText("Cleaning complete. Provision cleaned inputs before extracting features.");
                 } catch (InterruptedException ex) {
-
                     Thread.currentThread().interrupt();
-                    status.setText("Processing interrupted.");
-
+                    status.setText("Cleaning interrupted.");
                 } catch (java.util.concurrent.ExecutionException ex) {
-
-                    Throwable cause = ex.getCause();
-                    status.setText("Cleaning failed.");
-
-                    JOptionPane.showMessageDialog(
-                            App.this,
-                            cause != null
-                                    ? cause.getMessage()
-                                    : ex.getMessage(),
-                            "SGCC processing error",
-                            JOptionPane.ERROR_MESSAGE);
+                    processingFailed(ex);
                 }
             }
-
         }.execute();
+    }
+
+    private void loadAsync(PreprocessingVariant variant) {
+        status.setText("Extracting " + variant + " development features...");
+        new SwingWorker<LoadResult, Void>() {
+            private Path features;
+
+            @Override
+            protected LoadResult doInBackground() throws IOException {
+                features = FeatureExtractor.extract(DevelopmentDataAccess.open(), variant);
+                return parseDataset(features);
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    applyDataset(features, get());
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    status.setText("Feature extraction interrupted.");
+                } catch (java.util.concurrent.ExecutionException ex) {
+                    processingFailed(ex);
+                }
+            }
+        }.execute();
+    }
+
+    private void processingFailed(java.util.concurrent.ExecutionException ex) {
+        status.setText("Processing failed.");
+        JOptionPane.showMessageDialog(this, ex.getCause().getMessage(),
+                "SGCC processing error", JOptionPane.ERROR_MESSAGE);
     }
 
     private void showCleaningResults(
@@ -1007,11 +977,7 @@ public class App extends JFrame {
                 String.format("%,d",
                         c.inputRows - c.retainedRows));
 
-        datasetSummary.setText(
-                String.format(
-                        "Ready — %d of %d model features available.",
-                        countFeatureHeaders(),
-                        FEATURES.length));
+        datasetSummary.setText("Cleaning complete. Feature extraction requires verified inputs.");
 
         cleaningReport.setText(
                 c.summary() + "\n"
@@ -1244,7 +1210,7 @@ public class App extends JFrame {
                 "No model predictions loaded. Dataset labels are not predictions.");
 
         evaluationInfo.setText(
-                "Evaluation unavailable: provide held-out predictions and ground-truth labels.");
+                "Evaluation unavailable: provide verified development predictions and labels.");
 
         consumerModel.setRowCount(0);
         featuresModel.setRowCount(0);
@@ -1439,17 +1405,8 @@ public class App extends JFrame {
     // PREDICTION IMPORT
 
     private void choosePredictions() {
-        JFileChooser ch = new JFileChooser();
-
-        if (ch.showOpenDialog(this)
-                != JFileChooser.APPROVE_OPTION) {
-            return;
-        }
-
         try {
-            importPredictions(
-                    ch.getSelectedFile().toPath());
-
+            importPredictions(DevelopmentDataAccess.open());
         } catch (IOException ex) {
 
             JOptionPane.showMessageDialog(
@@ -1460,8 +1417,10 @@ public class App extends JFrame {
         }
     }
 
-    private void importPredictions(Path path)
+    private void importPredictions(DevelopmentDataAccess access)
             throws IOException {
+        Path path = access.input("cascade_predictions.csv");
+        Set<String> remaining = new HashSet<>(access.assignments().keySet());
 
         DefaultTableModel tmp = model(
                 "Consumer ID",
@@ -1512,6 +1471,9 @@ public class App extends JFrame {
             for (CSVRecord row : parser) {
 
                 String id = row.get("CONS_NO").trim();
+                if (!remaining.remove(id)) {
+                    throw new IOException("Unknown or repeated development prediction ID.");
+                }
                 String pred = row.get("PREDICTION").trim();
 
                 if (!pred.equals("0")
@@ -1573,6 +1535,9 @@ public class App extends JFrame {
                                 "TRUE_LABEL must be 0 or 1");
                     }
 
+                    if (Integer.parseInt(truth) != access.assignments().get(id).label()) {
+                        throw new IOException("Prediction label disagrees with the frozen split.");
+                    }
                     labelled++;
 
                     if (yes && truth.equals("1")) {
@@ -1591,6 +1556,10 @@ public class App extends JFrame {
 
             throw new IOException(
                     "Invalid numeric prediction score", ex);
+        }
+
+        if (!remaining.isEmpty() || (labelled != 0 && labelled != records)) {
+            throw new IOException("Provide all development predictions and either all labels or none.");
         }
 
         detectionModel.setRowCount(0);
@@ -1638,7 +1607,7 @@ public class App extends JFrame {
             evaluationInfo.setText(
                     String.format(
                             Locale.US,
-                            "Held-out labels: %d | Accuracy %.3f | Precision %.3f | Recall %.3f | F1 %.3f | FPR %.3f | TP %d FP %d TN %d FN %d",
+                            "Development labels: %d | Accuracy %.3f | Precision %.3f | Recall %.3f | F1 %.3f | FPR %.3f | TP %d FP %d TN %d FN %d",
                             labelled,
                             accuracy,
                             precision,
@@ -1678,18 +1647,10 @@ public class App extends JFrame {
             String[] names,
             CsvWriter content) {
 
-        JFileChooser c = new JFileChooser();
-        c.setSelectedFile(new File(filename));
-
-        if (c.showSaveDialog(this)
-                != JFileChooser.APPROVE_OPTION) {
-            return;
-        }
-
         try (
             Writer w = Files.newBufferedWriter(
-                    c.getSelectedFile().toPath(),
-                    StandardCharsets.UTF_8);
+                    DevelopmentDataAccess.open().output(filename),
+                    StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW);
 
             CSVPrinter csv = new CSVPrinter(
                     w, CSVFormat.DEFAULT)
@@ -1700,7 +1661,7 @@ public class App extends JFrame {
 
             status.setText(
                     "Exported: "
-                            + c.getSelectedFile().getName());
+                            + filename);
 
         } catch (IOException ex) {
 

@@ -5,6 +5,7 @@ import java.io.BufferedWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -32,9 +33,6 @@ public class XGBoostTrainer {
 
     private static final int NUM_FEATURES =
             XGBoostDataLoader.FEATURE_NAMES.length;
-
-    private static final Path OUTPUT_DIR =
-            Path.of("results", "threshold_optimization");
 
 
     // ==========================================
@@ -97,60 +95,11 @@ public class XGBoostTrainer {
         System.out.println("Boosting rounds: " + BOOSTING_ROUNDS);
         System.out.println("Threshold selection: DATA DRIVEN");
 
-        List<XGBoostDataLoader.Consumer> consumers =
-                XGBoostDataLoader.load();
-
+        DevelopmentDataAccess access = DevelopmentDataAccess.open();
         List<XGBoostDataLoader.Consumer> development =
-                new ArrayList<>();
-
-        int holdoutCount = 0;
-
-        // Separate development and final holdout
-
-        for (XGBoostDataLoader.Consumer c : consumers) {
-
-            if (c.development) {
-
-                if (c.fold < 0 || c.fold >= NUM_FOLDS) {
-                    throw new IllegalArgumentException(
-                            "Invalid development fold: " + c.fold
-                    );
-                }
-
-                if (c.label != 0 && c.label != 1) {
-                    throw new IllegalArgumentException(
-                            "Invalid class label: " + c.label
-                    );
-                }
-
-                development.add(c);
-
-            } else {
-
-                holdoutCount++;
-            }
-        }
-
-        System.out.println(
-                "\nTotal consumers: " + consumers.size()
-        );
-
-        System.out.println(
-                "Development consumers: " + development.size()
-        );
-
-        System.out.println(
-                "Untouched holdout consumers: " + holdoutCount
-        );
-
-        if (development.isEmpty()) {
-
-            throw new IllegalStateException(
-                    "Development dataset is empty."
-            );
-        }
-
-        Files.createDirectories(OUTPUT_DIR);
+                XGBoostDataLoader.loadDevelopment(access);
+        Path outputDir = access.newRun("threshold_optimization");
+        System.out.println("Development consumers: " + development.size());
 
         List<ValidationPrediction> allPredictions =
                 new ArrayList<>();
@@ -636,20 +585,22 @@ public class XGBoostTrainer {
         // SAVE RESULTS
         // ==========================================
 
-        saveThresholdSweep(sweep);
+        saveThresholdSweep(outputDir, sweep);
 
         saveThresholdCandidates(
+            outputDir,
                 candidates,
                 candidateNames
         );
 
-        saveOOFPredictions(allPredictions);
+        saveOOFPredictions(outputDir, allPredictions);
 
-        saveTopKResults(allTopKResults);
+        saveTopKResults(outputDir, allTopKResults);
 
-        saveTopKSummary(allTopKResults);
+        saveTopKSummary(outputDir, allTopKResults);
 
         saveFoldSummary(
+            outputDir,
                 averagePrecisions,
                 trainingTimes,
                 inferenceTimes
@@ -679,13 +630,8 @@ public class XGBoostTrainer {
         );
 
         System.out.println(
-                "Final holdout dataset was not used "
-                        + "for model fitting or threshold selection."
-        );
-
-        System.out.println(
                 "Results saved to: "
-                        + OUTPUT_DIR.toAbsolutePath()
+                        + outputDir.toAbsolutePath()
         );
     }
 
@@ -1393,15 +1339,16 @@ public class XGBoostTrainer {
     // ==========================================
 
     private static void saveThresholdSweep(
+            Path outputDir,
             List<ThresholdResult> results
     ) throws Exception {
 
         try (BufferedWriter writer =
                      Files.newBufferedWriter(
-                             OUTPUT_DIR.resolve(
+                             outputDir.resolve(
                                      "threshold_sweep.csv"
                              ),
-                             StandardCharsets.UTF_8
+                             StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW
                      )) {
 
             writer.write(
@@ -1450,16 +1397,17 @@ public class XGBoostTrainer {
     // ==========================================
 
     private static void saveThresholdCandidates(
+            Path outputDir,
             List<ThresholdResult> candidates,
             List<String> names
     ) throws Exception {
 
         try (BufferedWriter writer =
                      Files.newBufferedWriter(
-                             OUTPUT_DIR.resolve(
+                             outputDir.resolve(
                                      "threshold_candidates.csv"
                              ),
-                             StandardCharsets.UTF_8
+                             StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW
                      )) {
 
             writer.write(
@@ -1512,15 +1460,16 @@ public class XGBoostTrainer {
     // ==========================================
 
     private static void saveOOFPredictions(
+            Path outputDir,
             List<ValidationPrediction> predictions
     ) throws Exception {
 
         try (BufferedWriter writer =
                      Files.newBufferedWriter(
-                             OUTPUT_DIR.resolve(
+                             outputDir.resolve(
                                      "oof_predictions.csv"
                              ),
-                             StandardCharsets.UTF_8
+                             StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW
                      )) {
 
             writer.write(
@@ -1549,15 +1498,16 @@ public class XGBoostTrainer {
     // ==========================================
 
     private static void saveTopKResults(
+            Path outputDir,
             List<TopKResult> results
     ) throws Exception {
 
         try (BufferedWriter writer =
                      Files.newBufferedWriter(
-                             OUTPUT_DIR.resolve(
+                             outputDir.resolve(
                                      "topk_per_fold.csv"
                              ),
-                             StandardCharsets.UTF_8
+                             StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW
                      )) {
 
             writer.write(
@@ -1599,15 +1549,16 @@ public class XGBoostTrainer {
     // ==========================================
 
     private static void saveTopKSummary(
+            Path outputDir,
             List<TopKResult> results
     ) throws Exception {
 
         try (BufferedWriter writer =
                      Files.newBufferedWriter(
-                             OUTPUT_DIR.resolve(
+                             outputDir.resolve(
                                      "topk_summary.csv"
                              ),
-                             StandardCharsets.UTF_8
+                             StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW
                      )) {
 
             writer.write(
@@ -1685,6 +1636,7 @@ public class XGBoostTrainer {
     // ==========================================
 
     private static void saveFoldSummary(
+            Path outputDir,
             List<Double> averagePrecisions,
             List<Double> trainingTimes,
             List<Double> inferenceTimes
@@ -1692,10 +1644,10 @@ public class XGBoostTrainer {
 
         try (BufferedWriter writer =
                      Files.newBufferedWriter(
-                             OUTPUT_DIR.resolve(
+                             outputDir.resolve(
                                      "fold_summary.csv"
                              ),
-                             StandardCharsets.UTF_8
+                             StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW
                      )) {
 
             writer.write(
