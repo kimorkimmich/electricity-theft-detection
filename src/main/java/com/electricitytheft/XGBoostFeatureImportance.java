@@ -7,9 +7,6 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.*;
 
-import ml.dmlc.xgboost4j.java.Booster;
-import ml.dmlc.xgboost4j.java.DMatrix;
-import ml.dmlc.xgboost4j.java.XGBoost;
 
 public class XGBoostFeatureImportance {
 
@@ -47,7 +44,7 @@ public class XGBoostFeatureImportance {
                         ratio -> buildParameters(ratio * WEIGHT_MULTIPLIER)));
     }
 
-    private static void perform(DevelopmentDataAccess access, ExperimentRun run) throws Exception {
+    static void perform(DevelopmentDataAccess access, ExperimentRun run) throws Exception {
         Path outputDir = run.artifacts();
         List<XGBoostDataLoader.Consumer> development =
                 XGBoostDataLoader.loadDevelopment(access);
@@ -110,29 +107,13 @@ public class XGBoostFeatureImportance {
             System.out.printf(
                     "%nFold %d | Training: %d"
                             + " | Fraud weight: %.4f%n",
-                    fold + 1,
+                    fold,
                     training.size(),
                     scalePosWeight
             );
 
-            DMatrix trainMatrix = createMatrix(training);
-
-            Booster model = null;
-
-            try {
-
-                Map<String, Object> params =
-                        buildParameters(scalePosWeight);
-
-                run.checkFit(94, fold, BOOSTING_ROUNDS, params);
-                model = XGBoost.train(
-                        trainMatrix,
-                        params,
-                        BOOSTING_ROUNDS,
-                        new HashMap<String, DMatrix>(),
-                        null,
-                        null
-                );
+            try (var fit = run.fit(94, fold, BOOSTING_ROUNDS, buildParameters(scalePosWeight))) {
+                var model = fit.model();
 
                 // Extract importance from trained model
 
@@ -154,13 +135,6 @@ public class XGBoostFeatureImportance {
                 System.out.println(
                         "Feature importance extracted.");
 
-            } finally {
-
-                if (model != null) {
-                    model.dispose();
-                }
-
-                trainMatrix.dispose();
             }
         }
 
@@ -249,53 +223,10 @@ public class XGBoostFeatureImportance {
 
         params.put("eval_metric", "aucpr");
         params.put("seed", 42);
+        params.put("nthread", NativeFold.THREADS);
         params.put("verbosity", 0);
 
         return params;
-    }
-
-    // --------------------------------------------------
-    // CREATE DMATRIX
-    // --------------------------------------------------
-
-    private static DMatrix createMatrix(
-            List<XGBoostDataLoader.Consumer> consumers)
-            throws Exception {
-
-        int rows = consumers.size();
-
-        float[] data =
-                new float[rows * NUM_FEATURES];
-
-        float[] labels =
-                new float[rows];
-
-        for (int i = 0; i < rows; i++) {
-
-            XGBoostDataLoader.Consumer consumer =
-                    consumers.get(i);
-
-            System.arraycopy(
-                    consumer.features,
-                    0,
-                    data,
-                    i * NUM_FEATURES,
-                    NUM_FEATURES
-            );
-
-            labels[i] = consumer.label;
-        }
-
-        DMatrix matrix = new DMatrix(
-                data,
-                rows,
-                NUM_FEATURES,
-                Float.NaN
-        );
-
-        matrix.setLabel(labels);
-
-        return matrix;
     }
 
     // --------------------------------------------------
@@ -528,7 +459,7 @@ public class XGBoostFeatureImportance {
 
                             "%d,%s,%.8f,%.8f,%.8f",
 
-                            fold + 1,
+                            fold,
                             FEATURE_NAMES[feature],
                             gain[fold][feature],
                             weight[fold][feature],

@@ -30,6 +30,20 @@ artifacts/
 *.partial
 *.code-workspace
 
+# Local credentials and keys
+.env
+.env.*
+!.env.example
+!.env.template
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+credentials/
+secrets/
+
 # Java IDE files
 .vscode/
 .idea/

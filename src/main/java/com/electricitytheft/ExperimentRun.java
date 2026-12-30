@@ -41,7 +41,10 @@ final class ExperimentRun {
     }
 
     record Parent(String id, String manifestSha256) {}
-    record Receipt(String id, String manifestSha256) {}
+    enum Selection { SELECTED, INFEASIBLE }
+    record Receipt(String id, String manifestSha256, Selection selection) {
+        boolean shortlistAvailable() { return selection == Selection.SELECTED; }
+    }
 
     @FunctionalInterface
     interface Work {
@@ -53,12 +56,31 @@ final class ExperimentRun {
     private final ExperimentPlan plan;
     private final Map<String, Object> document;
     private List<XGBoostDataLoader.Prediction> predictions;
-    private int checkedFits;
+    private final DevelopmentDataAccess access;
+    private final Type type;
+    private final List<NativeFold.Evidence> successfulFits = new java.util.ArrayList<>();
+    private final Map<Integer, NativeFold> matrices = new TreeMap<>();
+    private List<XGBoostDataLoader.Consumer> consumers;
+    private Selection selection;
+    private final List<Map<String, Object>> trialCutoffs = new java.util.ArrayList<>();
+
+    static String scope(DevelopmentDataAccess access) {
+        return access.assignments().size() == DatasetPartitioner.ORIGINAL.development()
+                ? "DEVELOPMENT" : "SYNTHETIC";
+    }
+
+    void selection(Selection value) throws IOException {
+        check(type == Type.FINALIZATION && selection == null && value != null, "Invalid selection state");
+        selection = value;
+    }
 
     private ExperimentRun(DevelopmentDataAccess access, Type type, ExperimentPlan plan,
                           Map<String, Object> inputs) throws IOException {
         this.plan = plan;
+        this.access = access;
+        this.type = type;
         document = new TreeMap<>(definition(type, plan, inputs));
+        document.put("inputScope", scope(access));
         document.put("id", id);
         document.put("startedUtc", Instant.now().toString());
         document.put("environment", ExperimentEnvironment.capture());
@@ -74,19 +96,54 @@ final class ExperimentRun {
 
     List<XGBoostDataLoader.Prediction> predictions() {
         if (predictions == null) throw new IllegalStateException("Verified parent required");
-        return predictions;
+        return List.copyOf(predictions);
     }
 
     void checkFit(int trial, int fold, int rounds, Map<String, Object> parameters) throws IOException {
-        check(checkedFits < plan.fits().size() && plan.fits().get(checkedFits)
+        int next = successfulFits.size();
+        check(next < plan.fits().size() && plan.fits().get(next)
                 .equals(new ExperimentPlan.Fit(trial, fold, rounds, parameters)),
                 "Native fit differs from the recorded configuration");
-        checkedFits++;
+    }
+
+    NativeFold.Result fit(int trial, int fold, int rounds, Map<String, Object> parameters) throws Exception {
+        checkFit(trial, fold, rounds, parameters);
+        if (consumers == null) consumers = XGBoostDataLoader.loadDevelopment(access);
+        if (!matrices.containsKey(fold)) matrices.put(fold, new NativeFold(consumers, fold));
+        var result = matrices.get(fold).train(plan.fits().get(successfulFits.size()));
+        successfulFits.add(result.evidence());
+        if (type == Type.TUNING) {
+            var scores = result.rows().stream().mapToDouble(XGBoostDataLoader.Prediction::score).sorted().toArray();
+            java.util.function.IntToDoubleFunction descending = i -> scores[scores.length - 1 - i];
+            trialCutoffs.add(Map.of("trial", trial, "fold", fold, "allConsumers", scores.length,
+                    "top20", InclusiveTopK.all(scores.length, 0.20, descending),
+                    "top30", InclusiveTopK.all(scores.length, 0.30, descending)));
+        }
+        return result;
+    }
+
+    // Reconstruct the original validation order even when an OOF writer sorts by score.
+    static List<NativeFold.Evidence> replay(DevelopmentDataAccess access, ExperimentPlan plan,
+                                           List<XGBoostDataLoader.Prediction> rows) throws IOException {
+        var data = XGBoostDataLoader.loadDevelopment(access);
+        var scores = new java.util.HashMap<String, XGBoostDataLoader.Prediction>();
+        for (var row : rows) scores.put(row.consumerId(), row);
+        var result = new java.util.ArrayList<NativeFold.Evidence>();
+        for (var fit : plan.fits()) {
+            int fold = fit.validationFold();
+            var train = data.stream().filter(c -> c.fold != fold).toList();
+            var validation = data.stream().filter(c -> c.fold == fold).toList();
+            var ordered = validation.stream().map(c -> scores.get(c.consumerId)).toList();
+            result.add(NativeFold.evidence(fit, NativeFold.membership(train), NativeFold.membership(validation), ordered));
+        }
+        return result;
     }
 
     private String publish(String status) throws IOException {
         document.put("status", status);
-        document.put("checkedFits", checkedFits);
+        document.put("checkedFits", successfulFits.size());
+        document.put("successfulFits", successfulFits);
+        if (type == Type.TUNING) document.put("topKPerTrialAndFold", trialCutoffs);
         if (!status.equals("running")) document.put("finishedUtc", Instant.now().toString());
         byte[] bytes = serialize(document);
         String pin = digest(bytes);
@@ -98,8 +155,8 @@ final class ExperimentRun {
         return pin;
     }
 
-    private static List<XGBoostDataLoader.Prediction> validateOOF(DevelopmentDataAccess access,
-                                                               Path artifacts, String hash) throws IOException {
+    static List<XGBoostDataLoader.Prediction> validateOOF(DevelopmentDataAccess access,
+                                                         Path artifacts, String hash) throws IOException {
         byte[] bytes = snapshot(file(artifacts, OOF), hash);
         var reader = new InputStreamReader(new ByteArrayInputStream(bytes), StandardCharsets.UTF_8.newDecoder());
         return XGBoostDataLoader.readPredictions(access, reader);
@@ -132,12 +189,20 @@ final class ExperimentRun {
             if (type.downstream()) run.attach(access, parent, inputs);
             else check(parent == null, "Unexpected parent");
             work.perform(run);
-            check(run.checkedFits == plan.fits().size(), "Missing planned fit");
+            check(run.successfulFits.size() == plan.fits().size(), "Missing planned fit");
             check(inputs.equals(access.experimentInputs()), "Development inputs changed");
             var hashes = outputs(run.artifacts(), type);
             if (hashes.containsKey(OOF)) {
-                validateOOF(access, run.artifacts(), hashes.get(OOF));
+                run.predictions = validateOOF(access, run.artifacts(), hashes.get(OOF));
+                check(run.successfulFits.equals(replay(access, plan, run.predictions)), "Scores differ from native fits");
+                run.document.put("pooledMetrics", PredictionMetrics.calculate(run.predictions));
                 run.document.put("prediction", prediction(run.id, run.document, hashes.get(OOF)));
+            }
+            ExperimentArtifacts.validate(run.artifacts(), type, hashes, run.predictions, run.successfulFits,
+                    plan, run.selection);
+            if (type == Type.FINALIZATION) {
+                run.document.put("selectionOutcome", run.selection.name());
+                run.document.put("shortlistAvailable", run.selection == Selection.SELECTED);
             }
             run.document.put("outputs", hashes);
             pin = run.publish("completed");
@@ -149,8 +214,10 @@ final class ExperimentRun {
                 ex.addSuppressed(failure);
             }
             throw ex;
+        } finally {
+            run.matrices.values().forEach(NativeFold::close);
         }
         System.out.println("Completed experiment " + run.id + " manifest SHA-256 " + pin);
-        return new Receipt(run.id, pin);
+        return new Receipt(run.id, pin, run.selection);
     }
 }

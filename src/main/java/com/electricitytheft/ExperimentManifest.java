@@ -19,7 +19,7 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 
 import static com.electricitytheft.DevelopmentDataAccess.*;
 
-/** Version 1 uses sorted map keys, ordered lists and explicit, externally pinned parent references. */
+/** Version 3 uses sorted map keys, ordered lists and explicit, externally pinned parent references. */
 final class ExperimentManifest {
     private ExperimentManifest() {}
 
@@ -61,13 +61,19 @@ final class ExperimentManifest {
         for (int i = 0; i < fits; i++) {
             var fit = plan.fits().get(i);
             check(fit.validationFold() == i % 5 && fit.rounds() > 0 && fit.trial() > 0
+                    && Integer.valueOf(NativeFold.THREADS).equals(fit.parameters().get("nthread"))
                     && fit.parameters().keySet().containsAll(List.of("seed", "objective", "scale_pos_weight",
                             "tree_method", "booster", "eval_metric")), "Incomplete model configuration");
         }
-        return Map.of("schemaVersion", 1, "type", type.name(), "inputs", inputs,
-                "featureSchema", Map.of("version", 1, "orderedNames", List.of(XGBoostDataLoader.FEATURE_NAMES)),
+        return Map.of("schemaVersion", 3, "type", type.name(), "inputs", inputs,
+                "featureSchema", Map.of("version", 1, "orderedNames", List.of(XGBoostDataLoader.FEATURE_NAMES),
+                        "calculationVersion", inputs.get("features").toString().endsWith("_v1.csv")
+                                ? 1 : FeatureExtractor.CALCULATION_VERSION),
                 "crossValidation", Map.of("folds", 5, "strategy", "fixed stratified consumer folds 0..4",
-                        "validation", "each ID once; training uses the other four folds"),
+                        "validation", "each ID once; training uses the other four folds",
+                        "topK", type.downstream() ? "per fold, ceil percent of threshold survivors"
+                                : "per fold, round fraction of all consumers, minimum one",
+                        "order", "score descending; include all scores >= Kth eligible score; IDs for output only"),
                 "configuration", plan, "configurationSha256", digest(serialize(plan)),
                 "metrics", METRICS, "inputIntegrity", "VERIFIED", "historicalProvenance", HISTORICAL_PROVENANCE);
     }
@@ -149,7 +155,14 @@ final class ExperimentManifest {
                 && (env.path("dirty").isBoolean() || "UNAVAILABLE".equals(env.path("dirty").textValue()))
                 && env.path("processors").isInt() && env.path("processors").asInt() > 0,
                 "Invalid Git or processor metadata");
+        for (String field : List.of("sourceSha256", "compiledSha256")) {
+            check(env.path(field).asText().matches("UNAVAILABLE|[0-9a-f]{64}"), "Invalid code fingerprint");
+        }
+        check(List.of("CLEAN_BUILD_CANDIDATE", "DEVELOPMENT").contains(env.path("executionClass").asText()),
+                "Missing execution class");
         var nativeSettings = env.path("native");
+        check(Integer.toString(NativeFold.THREADS).equals(nativeSettings.path("nthread").asText()),
+                "Native thread mismatch");
         for (String key : List.of("nthread", "effectiveThreads", "OMP_NUM_THREADS", "nativeVersion")) {
             check(nativeSettings.path(key).isTextual() && !nativeSettings.path(key).asText().isBlank(),
                     "Missing native settings");
@@ -166,6 +179,14 @@ final class ExperimentManifest {
         check(doc.path("outputs").equals(JSON.valueToTree(hashes))
                 && doc.path("prediction").equals(JSON.valueToTree(prediction(id, expected, hashes.get(OOF)))),
                 "Parent artifact or prediction lineage mismatch");
+        check(doc.path("inputScope").asText().equals(ExperimentRun.scope(access)), "Synthetic scope mismatch");
+        var predictions = ExperimentRun.validateOOF(access, directory.resolve("artifacts"), hashes.get(OOF));
+        var evidence = ExperimentRun.replay(access, XGBoostOptimizedTrainer.plan(access), predictions);
+        check(doc.path("successfulFits").equals(JSON.valueToTree(evidence))
+                && doc.path("pooledMetrics").equals(JSON.valueToTree(PredictionMetrics.calculate(predictions))),
+                "Parent native evidence mismatch");
+        ExperimentArtifacts.validate(directory.resolve("artifacts"), type, hashes, predictions, evidence,
+                XGBoostOptimizedTrainer.plan(access), null);
         return hashes.get(OOF);
     }
 }

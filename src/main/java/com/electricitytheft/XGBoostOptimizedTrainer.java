@@ -14,9 +14,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
-import ml.dmlc.xgboost4j.java.Booster;
-import ml.dmlc.xgboost4j.java.DMatrix;
-import ml.dmlc.xgboost4j.java.XGBoost;
 
 public class XGBoostOptimizedTrainer {
 
@@ -35,7 +32,7 @@ public class XGBoostOptimizedTrainer {
     private static final double[] TOP_PERCENTAGES =
             {0.10, 0.15, 0.20, 0.25, 0.30};
 
-    private record Prediction(
+    record Prediction(
             String consumerId,
             int fold,
             int actual,
@@ -62,11 +59,11 @@ public class XGBoostOptimizedTrainer {
             Metrics metrics
     ) {}
 
-    private record TopKResult(
+    record TopKResult(
             int fold,
             double percentage,
             int total,
-            int k,
+            InclusiveTopK selection,
             int positives,
             int captured,
             double precision,
@@ -94,7 +91,7 @@ public class XGBoostOptimizedTrainer {
 
     static ExperimentPlan plan(DevelopmentDataAccess access) {
         return ExperimentPlan.training("Pooled distinct-score sweep, max F1/F2 and recall constraints;"
-                + " per-fold round K by descending score, ID tie break",
+                + " per-fold round K of all consumers, descending score, include every cutoff tie",
                 Map.of("recallTargets", RECALL_TARGETS, "topFractions", TOP_PERCENTAGES,
                         "weightMultiplier", WEIGHT_MULTIPLIER),
                 ExperimentPlan.folds(ExperimentPlan.classRatios(access), 94, BOOSTING_ROUNDS,
@@ -174,7 +171,7 @@ public class XGBoostOptimizedTrainer {
             System.out.println(
                     "\n----------------------------------------");
 
-            System.out.println("FOLD " + (fold + 1));
+            System.out.println("FOLD " + (fold));
 
             System.out.println(
                     "Training: " + training.size());
@@ -186,66 +183,15 @@ public class XGBoostOptimizedTrainer {
                     "Fraud weight: %.6f%n",
                     scalePosWeight);
 
-            DMatrix trainMatrix = null;
-            DMatrix validationMatrix = null;
-            Booster model = null;
-
-            try {
-
-                trainMatrix = createMatrix(training);
-
-                validationMatrix = createMatrix(validation);
-
-                Map<String, Object> params =
-                        buildParameters(scalePosWeight);
-
-                run.checkFit(94, fold, BOOSTING_ROUNDS, params);
-                long trainStart = System.nanoTime();
-
-                model = XGBoost.train(
-                        trainMatrix,
-                        params,
-                        BOOSTING_ROUNDS,
-                        new HashMap<String, DMatrix>(),
-                        null,
-                        null
-                );
-
-                double trainingSeconds =
-                        (System.nanoTime() - trainStart) / 1e9;
-
-                long inferenceStart = System.nanoTime();
-
-                float[][] scores =
-                        model.predict(validationMatrix);
-
-                double inferenceSeconds =
-                        (System.nanoTime() - inferenceStart) / 1e9;
+            try (var fit = run.fit(94, fold, BOOSTING_ROUNDS, buildParameters(scalePosWeight))) {
+                double trainingSeconds = fit.trainingSeconds();
+                double inferenceSeconds = fit.inferenceSeconds();
 
                 List<Prediction> foldPredictions =
                         new ArrayList<>();
 
-                for (int i = 0; i < validation.size(); i++) {
-
-                    XGBoostDataLoader.Consumer consumer =
-                            validation.get(i);
-
-                    double score = scores[i][0];
-
-                    if (!Double.isFinite(score)
-                            || score < 0 || score > 1) {
-
-                        throw new IllegalStateException(
-                                "Invalid prediction for "
-                                        + consumer.consumerId);
-                    }
-
-                    Prediction prediction = new Prediction(
-                            consumer.consumerId,
-                            fold,
-                            consumer.label,
-                            score
-                    );
+                for (var row : fit.rows()) {
+                    Prediction prediction = new Prediction(row.consumerId(), row.fold(), row.label(), row.score());
 
                     foldPredictions.add(prediction);
                     pooledPredictions.add(prediction);
@@ -303,19 +249,6 @@ public class XGBoostOptimizedTrainer {
                     );
                 }
 
-            } finally {
-
-                if (model != null) {
-                    model.dispose();
-                }
-
-                if (trainMatrix != null) {
-                    trainMatrix.dispose();
-                }
-
-                if (validationMatrix != null) {
-                    validationMatrix.dispose();
-                }
             }
         }
 
@@ -482,53 +415,10 @@ public class XGBoostOptimizedTrainer {
 
         params.put("eval_metric", "aucpr");
         params.put("seed", SEED);
+        params.put("nthread", NativeFold.THREADS);
         params.put("verbosity", 0);
 
         return params;
-    }
-
-    // ==================================================
-    // CREATE DMATRIX
-    // ==================================================
-
-    private static DMatrix createMatrix(
-            List<XGBoostDataLoader.Consumer> consumers)
-            throws Exception {
-
-        int rows = consumers.size();
-
-        float[] data =
-                new float[rows * NUM_FEATURES];
-
-        float[] labels =
-                new float[rows];
-
-        for (int i = 0; i < rows; i++) {
-
-            XGBoostDataLoader.Consumer consumer =
-                    consumers.get(i);
-
-            System.arraycopy(
-                    consumer.features,
-                    0,
-                    data,
-                    i * NUM_FEATURES,
-                    NUM_FEATURES
-            );
-
-            labels[i] = consumer.label;
-        }
-
-        DMatrix matrix = new DMatrix(
-                data,
-                rows,
-                NUM_FEATURES,
-                Float.NaN
-        );
-
-        matrix.setLabel(labels);
-
-        return matrix;
     }
 
     // ==================================================
@@ -542,7 +432,6 @@ public class XGBoostOptimizedTrainer {
                 Comparator.comparingDouble(
                         Prediction::score)
                         .reversed()
-                        .thenComparing(Prediction::consumerId)
         );
     }
 
@@ -565,7 +454,7 @@ public class XGBoostOptimizedTrainer {
     // AVERAGE PRECISION
     // ==================================================
 
-    private static double averagePrecision(
+    static double averagePrecision(
             List<Prediction> sorted) {
 
         int positives = countPositives(sorted);
@@ -617,7 +506,7 @@ public class XGBoostOptimizedTrainer {
     // ROC-AUC USING TRAPEZOIDAL INTEGRATION
     // ==================================================
 
-    private static double rocAuc(
+    static double rocAuc(
             List<Prediction> sorted) {
 
         int positives = countPositives(sorted);
@@ -837,7 +726,7 @@ public class XGBoostOptimizedTrainer {
     // TOP-K EVALUATION
     // ==================================================
 
-    private static TopKResult evaluateTopK(
+    static TopKResult evaluateTopK(
             List<Prediction> sorted,
             int fold,
             double percentage) {
@@ -846,12 +735,8 @@ public class XGBoostOptimizedTrainer {
 
         int positives = countPositives(sorted);
 
-        int k = Math.max(
-                1,
-                (int) Math.round(total * percentage)
-        );
-
-        k = Math.min(k, total);
+        var selection = InclusiveTopK.all(total, percentage, i -> sorted.get(i).score());
+        int k = selection.realizedK();
 
         int captured = 0;
 
@@ -881,7 +766,7 @@ public class XGBoostOptimizedTrainer {
                 fold,
                 percentage,
                 total,
-                k,
+                selection,
                 positives,
                 captured,
                 precision,
@@ -940,7 +825,7 @@ public class XGBoostOptimizedTrainer {
         System.out.println(name);
 
         System.out.printf(
-                "Threshold: %.10f%n",
+                "Threshold: %.17g%n",
                 result.threshold());
 
         System.out.printf(
@@ -1198,7 +1083,7 @@ public class XGBoostOptimizedTrainer {
                              StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)) {
 
             writer.write(
-                    "fold,percentage,total,k,positives,"
+                    "fold,top_percent_of_all_consumers,total," + InclusiveTopK.FOLD_COLUMNS + ",positives,"
                             + "captured,missed,precision,"
                             + "recall,lift,workload_reduction");
 
@@ -1209,13 +1094,13 @@ public class XGBoostOptimizedTrainer {
                 writer.write(String.format(
                         Locale.US,
 
-                        "%d,%.4f,%d,%d,%d,%d,%d,"
+                        "%d,%.4f,%d,%s,%d,%d,%d,"
                                 + "%.8f,%.8f,%.8f,%.8f",
 
                         r.fold(),
-                        r.percentage(),
+                        100 * r.percentage(),
                         r.total(),
-                        r.k(),
+                        r.selection().csv(),
                         r.positives(),
                         r.captured(),
                         r.positives() - r.captured(),
@@ -1246,7 +1131,7 @@ public class XGBoostOptimizedTrainer {
                              StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)) {
 
             writer.write(
-                    "percentage,mean_precision,sd_precision,"
+                    "top_percent_of_all_consumers,mean_precision,sd_precision,"
                             + "mean_recall,sd_recall,"
                             + "mean_lift,sd_lift,"
                             + "mean_workload_reduction");
@@ -1283,7 +1168,7 @@ public class XGBoostOptimizedTrainer {
                         "%.4f,%.8f,%.8f,%.8f,"
                                 + "%.8f,%.8f,%.8f,%.8f",
 
-                        percentage,
+                        100 * percentage,
                         mean(precision),
                         standardDeviation(precision),
                         mean(recall),

@@ -36,7 +36,7 @@ public class XGBoostShortlistEvaluator {
             50, 60, 70, 80, 90, 100
     };
 
-    private record Result(
+    record Result(
             int recallTarget,
             double threshold,
             int topPercentage,
@@ -54,7 +54,7 @@ public class XGBoostShortlistEvaluator {
             double conditionalRecall,
             double lift,
             double fpr,
-            double workloadReduction
+            double workloadReduction, InclusiveTopK.Screening selection
     ) {}
 
     public static void main(String[] args) throws Exception {
@@ -67,8 +67,8 @@ public class XGBoostShortlistEvaluator {
     }
 
     static ExperimentPlan plan(DevelopmentDataAccess access) {
-        return ExperimentPlan.screening("Fixed thresholds; per-fold ceil K of survivors, score descending then ID",
-                Map.of("thresholds", THRESHOLDS, "recallTargetsPercent", RECALL_TARGETS,
+        return ExperimentPlan.screening("Fixed UNVERIFIED historical thresholds with nominal recall labels only; per-fold ceil K of survivors, score descending, include every cutoff tie",
+                Map.of("thresholds", THRESHOLDS, "historicalNominalRecallPercent", RECALL_TARGETS,
                         "topPercent", TOP_PERCENTAGES, "finalRecallTargets", FINAL_RECALL_TARGETS));
     }
 
@@ -112,7 +112,7 @@ public class XGBoostShortlistEvaluator {
                     "\n========================================");
 
             System.out.printf(
-                    "THRESHOLD: %.10f | INITIAL R%d%n",
+                    "THRESHOLD: %.17g | HISTORICAL NOMINAL R%d%n",
                     threshold,
                     recallTarget
             );
@@ -148,7 +148,7 @@ public class XGBoostShortlistEvaluator {
     // COMBINED THRESHOLD + TOP-K EVALUATION
     // ==================================================
 
-    private static Result evaluate(
+    static Result evaluate(
             List<Prediction> predictions,
             int recallTarget,
             double threshold,
@@ -168,11 +168,13 @@ public class XGBoostShortlistEvaluator {
         int tp = 0;
         int fp = 0;
 
+        List<InclusiveTopK> cutoffs = new ArrayList<>();
         // Apply threshold and Top-K separately
         // within each validation fold.
 
         for (int fold = 0; fold < NUM_FOLDS; fold++) {
 
+            int foldSize = 0;
             List<Prediction> suspicious =
                     new ArrayList<>();
 
@@ -184,6 +186,7 @@ public class XGBoostShortlistEvaluator {
                     continue;
                 }
 
+                foldSize++;
                 if (prediction.score() >= threshold) {
 
                     suspicious.add(prediction);
@@ -196,25 +199,12 @@ public class XGBoostShortlistEvaluator {
 
             // STEP 2: Rank suspicious consumers
 
-            suspicious.sort(
-                    Comparator.comparingDouble(
-                            Prediction::score)
-                            .reversed()
-                            .thenComparing(
-                                    Prediction::consumerId)
-            );
+            suspicious.sort(Comparator.comparingDouble(Prediction::score).reversed());
+            var cutoff = InclusiveTopK.survivors(suspicious, suspicious.size(), percentage, foldSize);
+            cutoffs.add(cutoff);
+            int k = cutoff.realizedK();
 
-            // STEP 3: Calculate Top-K
-            // K is a percentage of threshold survivors.
-
-            int k = (int) Math.ceil(
-                    suspicious.size()
-                            * percentage / 100.0
-            );
-
-            k = Math.min(k, suspicious.size());
-
-            // STEP 4: Select consumers for LSTM
+            // STEP 3: Select consumers for LSTM
 
             for (int i = 0; i < k; i++) {
 
@@ -270,7 +260,7 @@ public class XGBoostShortlistEvaluator {
                 conditionalRecall,
                 lift,
                 fpr,
-                workloadReduction
+                workloadReduction, new InclusiveTopK.Screening(cutoffs)
         );
     }
 
@@ -411,15 +401,15 @@ public class XGBoostShortlistEvaluator {
             Result r = best.get();
 
             System.out.printf(
-                    "Threshold: %.10f%n",
+                    "Threshold: %.17g%n",
                     r.threshold());
 
             System.out.println(
-                    "Initial recall target: R"
+                    "Historical nominal recall: R"
                             + r.recallTarget());
 
             System.out.println(
-                    "Top-K: " + r.topPercentage() + "%");
+                    "Top-K: " + r.topPercentage() + "% of threshold survivors per fold");
 
             System.out.printf(
                     "Achieved recall: %.2f%%%n",
@@ -454,13 +444,13 @@ public class XGBoostShortlistEvaluator {
                              StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)) {
 
             writer.write(
-                    "initial_recall_target,threshold,"
-                            + "top_percentage,total,total_fraud,"
+                    "historical_nominal_recall_percent,threshold,"
+                            + "top_percent_of_survivors,total,total_fraud,"
                             + "threshold_passed,threshold_fraud,"
                             + "forwarded,tp,fp,tn,fn,"
                             + "precision,overall_recall,"
                             + "conditional_recall,lift,fpr,"
-                            + "workload_reduction");
+                            + "workload_reduction," + InclusiveTopK.SCREEN_COLUMNS);
 
             writer.newLine();
 
@@ -493,7 +483,7 @@ public class XGBoostShortlistEvaluator {
                         r.fpr(),
                         r.workloadReduction()
                 ));
-
+                writer.write("," + r.selection().csv());
                 writer.newLine();
             }
         }

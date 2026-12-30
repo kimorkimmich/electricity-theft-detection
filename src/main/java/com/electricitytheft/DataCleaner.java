@@ -142,6 +142,7 @@ public final class DataCleaner {
             }
             columns.sort((x, y) -> parsedDates.get(x).compareTo(parsedDates.get(y)));
             int[] positions = columns.stream().mapToInt(Integer::intValue).toArray();
+        long[] days = columns.stream().mapToLong(j -> parsedDates.get(j).toEpochDay()).toArray();
 
             // Retain source column order in all outputs; use chronological order for interpolation.
             cappedPrinter.printRecord((Object[]) names);
@@ -237,7 +238,7 @@ public final class DataCleaner {
                     } else if (j - prev > 1) {
                         double from = a[prev], to = a[j];
                         for (int z = prev + 1; z < j; z++)
-                            a[z] = from + (to - from) * (z - prev) / (j - prev);
+                            a[z] = from + (to - from) * (days[z] - days[prev]) / (days[j] - days[prev]);
                     }
                     prev = j;
                 }

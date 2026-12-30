@@ -7,9 +7,6 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.*;
 
-import ml.dmlc.xgboost4j.java.Booster;
-import ml.dmlc.xgboost4j.java.DMatrix;
-import ml.dmlc.xgboost4j.java.XGBoost;
 
 public class XGBoostTuner {
 
@@ -67,20 +64,10 @@ public class XGBoostTuner {
             double weightMultiplier
     ) {}
 
-    // Stores one validation prediction
 
     private record Prediction(
             int label,
             double score
-    ) {}
-
-    // Stores matrices for one cross-validation fold
-
-    private record FoldData(
-            DMatrix train,
-            DMatrix validation,
-            int[] validationLabels,
-            double classRatio
     ) {}
 
     // Stores complete results for one trial
@@ -124,7 +111,7 @@ public class XGBoostTuner {
                     ratio -> buildParameters(config, ratio)));
         }
         return ExperimentPlan.training("Seeded unique random search with baseline first; rank mean fold AP"
-                + " then reduction at 95% recall, descending",
+                + " then reduction at 95% recall, descending; per-fold round K of all consumers, descending score, include every cutoff tie",
                 Map.of("seed", SEED, "generator", "java.util.Random", "trials", configurations,
                         "topFractions", List.of(0.20, 0.30), "recallTargets", List.of(0.90, 0.95)), fits);
     }
@@ -142,8 +129,7 @@ public class XGBoostTuner {
         System.out.println("Total model fits: "
                 + NUM_TRIALS * NUM_FOLDS);
 
-        List<FoldData> folds =
-                prepareFolds(development);
+        List<Double> ratios = ExperimentPlan.classRatios(access);
 
         List<TrialResult> results =
                 new ArrayList<>();
@@ -157,44 +143,35 @@ public class XGBoostTuner {
             writer.write(csvHeader());
             writer.newLine();
 
-            try {
+            for (int i = 0; i < configurations.size(); i++) {
 
-                for (int i = 0; i < configurations.size(); i++) {
+                int trial = i + 1;
 
-                    int trial = i + 1;
+                Config config = configurations.get(i);
 
-                    Config config = configurations.get(i);
+                TrialResult result =
+                        evaluateConfiguration(
+                            trial, config, ratios, run);
 
-                    TrialResult result =
-                            evaluateConfiguration(
-                                    trial, config, folds, run);
+                results.add(result);
 
-                    results.add(result);
+                printTrial(result);
 
-                    printTrial(result);
+                writer.write(toCsv(result));
+                writer.newLine();
+                writer.flush();
 
-                    writer.write(toCsv(result));
-                    writer.newLine();
-                    writer.flush();
+                TrialResult best = results.stream()
+                        .max(Comparator.comparingDouble(
+                                TrialResult::meanAP))
+                        .orElseThrow();
 
-                    TrialResult best = results.stream()
-                            .max(Comparator.comparingDouble(
-                                    TrialResult::meanAP))
-                            .orElseThrow();
-
-                    System.out.printf(
-                            "Best so far: Trial %d | AP = %.6f%n%n",
-                            best.trial(),
-                            best.meanAP());
-                }
-
-            } finally {
-
-                for (FoldData fold : folds) {
-                    fold.train().dispose();
-                    fold.validation().dispose();
-                }
+                System.out.printf(
+                        "Best so far: Trial %d | AP = %.6f%n%n",
+                        best.trial(),
+                        best.meanAP());
             }
+
         }
 
         // Rank configurations by mean cross-validation AP
@@ -295,140 +272,13 @@ public class XGBoostTuner {
     }
 
     // --------------------------------------------------
-    // PREPARE CROSS-VALIDATION FOLDS
-    // --------------------------------------------------
-
-    private static List<FoldData> prepareFolds(
-            List<XGBoostDataLoader.Consumer> development)
-            throws Exception {
-
-        List<FoldData> folds = new ArrayList<>();
-
-        for (int fold = 0; fold < NUM_FOLDS; fold++) {
-
-            List<XGBoostDataLoader.Consumer> training =
-                    new ArrayList<>();
-
-            List<XGBoostDataLoader.Consumer> validation =
-                    new ArrayList<>();
-
-            int positives = 0;
-            int negatives = 0;
-
-            for (XGBoostDataLoader.Consumer consumer
-                    : development) {
-
-                if (consumer.fold == fold) {
-
-                    validation.add(consumer);
-
-                } else {
-
-                    training.add(consumer);
-
-                    if (consumer.label == 1) {
-                        positives++;
-                    } else {
-                        negatives++;
-                    }
-                }
-            }
-
-            if (positives == 0 || negatives == 0
-                    || validation.isEmpty()) {
-
-                throw new IllegalStateException(
-                        "Invalid cross-validation fold: " + fold);
-            }
-
-            double classRatio =
-                    (double) negatives / positives;
-
-            DMatrix trainMatrix = createMatrix(training);
-
-            DMatrix validationMatrix =
-                    createMatrix(validation);
-
-            int[] validationLabels =
-                    new int[validation.size()];
-
-            for (int i = 0; i < validation.size(); i++) {
-
-                validationLabels[i] =
-                        validation.get(i).label;
-            }
-
-            folds.add(new FoldData(
-                    trainMatrix,
-                    validationMatrix,
-                    validationLabels,
-                    classRatio
-            ));
-
-            System.out.printf(
-                    "Fold %d | Train: %d | Validation: %d"
-                            + " | Class ratio: %.4f%n",
-                    fold + 1,
-                    training.size(),
-                    validation.size(),
-                    classRatio);
-        }
-
-        return folds;
-    }
-
-    // --------------------------------------------------
-    // CONVERT CONSUMERS INTO XGBOOST MATRIX
-    // --------------------------------------------------
-
-    private static DMatrix createMatrix(
-            List<XGBoostDataLoader.Consumer> consumers)
-            throws Exception {
-
-        int rows = consumers.size();
-
-        float[] data =
-                new float[rows * NUM_FEATURES];
-
-        float[] labels =
-                new float[rows];
-
-        for (int i = 0; i < rows; i++) {
-
-            XGBoostDataLoader.Consumer consumer =
-                    consumers.get(i);
-
-            System.arraycopy(
-                    consumer.features,
-                    0,
-                    data,
-                    i * NUM_FEATURES,
-                    NUM_FEATURES
-            );
-
-            labels[i] = consumer.label;
-        }
-
-        DMatrix matrix = new DMatrix(
-                data,
-                rows,
-                NUM_FEATURES,
-                Float.NaN
-        );
-
-        matrix.setLabel(labels);
-
-        return matrix;
-    }
-
-    // --------------------------------------------------
     // EVALUATE ONE HYPERPARAMETER CONFIGURATION
     // --------------------------------------------------
 
     private static TrialResult evaluateConfiguration(
             int trial,
             Config config,
-            List<FoldData> folds, ExperimentRun run)
+            List<Double> ratios, ExperimentRun run)
             throws Exception {
 
         double[] foldAP = new double[NUM_FOLDS];
@@ -444,47 +294,15 @@ public class XGBoostTuner {
 
         for (int i = 0; i < NUM_FOLDS; i++) {
 
-            FoldData fold = folds.get(i);
-
-            Map<String, Object> params =
-                    buildParameters(config, fold.classRatio());
-
-            run.checkFit(trial, i, config.rounds(), params);
-            long start = System.nanoTime();
-
-            Booster model = XGBoost.train(
-                    fold.train(),
-                    params,
-                    config.rounds(),
-                    new HashMap<String, DMatrix>(),
-                    null,
-                    null
-            );
-
-            totalTrainingSeconds +=
-                    (System.nanoTime() - start) / 1e9;
-
-            try {
-
-                float[][] predictions =
-                        model.predict(fold.validation());
+            var params = buildParameters(config, ratios.get(i));
+            try (var fit = run.fit(trial, i, config.rounds(), params)) {
+                totalTrainingSeconds += fit.trainingSeconds();
 
                 List<Prediction> foldPredictions =
                         new ArrayList<>();
 
-                for (int j = 0; j < predictions.length; j++) {
-
-                    double score = predictions[j][0];
-
-                    if (!Double.isFinite(score)) {
-                        throw new IllegalStateException(
-                                "Invalid model prediction.");
-                    }
-
-                    Prediction prediction = new Prediction(
-                            fold.validationLabels()[j],
-                            score
-                    );
+                for (var row : fit.rows()) {
+                    Prediction prediction = new Prediction(row.label(), row.score());
 
                     foldPredictions.add(prediction);
                     pooledPredictions.add(prediction);
@@ -492,8 +310,7 @@ public class XGBoostTuner {
 
                 foldPredictions.sort(
                         Comparator.comparingDouble(
-                                Prediction::score)
-                                .reversed());
+                                Prediction::score).reversed());
 
                 foldAP[i] =
                         averagePrecision(foldPredictions);
@@ -504,16 +321,12 @@ public class XGBoostTuner {
                 foldRecall30[i] =
                         recallAtK(foldPredictions, 0.30);
 
-            } finally {
-
-                model.dispose();
             }
         }
 
         pooledPredictions.sort(
                 Comparator.comparingDouble(
-                        Prediction::score)
-                        .reversed());
+                        Prediction::score).reversed());
 
         double pooledAP =
                 averagePrecision(pooledPredictions);
@@ -581,6 +394,7 @@ public class XGBoostTuner {
 
         params.put("seed", SEED);
 
+        params.put("nthread", NativeFold.THREADS);
         params.put("verbosity", 0);
 
         return params;
@@ -666,10 +480,7 @@ public class XGBoostTuner {
             return 0;
         }
 
-        int k = Math.max(
-                1,
-                (int) Math.round(
-                        sorted.size() * percentage));
+        int k = InclusiveTopK.all(sorted.size(), percentage, i -> sorted.get(i).score()).realizedK();
 
         int captured = 0;
 

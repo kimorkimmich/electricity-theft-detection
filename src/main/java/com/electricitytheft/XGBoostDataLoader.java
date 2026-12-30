@@ -144,10 +144,6 @@ public class XGBoostDataLoader {
 
         String text = value.trim();
 
-        if (text.isEmpty() || text.equalsIgnoreCase("NaN")) {
-            return Float.NaN;
-        }
-
         try {
             double number = Double.parseDouble(text);
 

@@ -32,6 +32,7 @@ import org.apache.commons.csv.CSVRecord;
 public final class FeatureExtractor {
     private FeatureExtractor() {}
 
+    static final int CALCULATION_VERSION = 2;
     private static final int WINDOW = 30;
     private static final int MIN_MONTH_DAYS = 20;
     private static final double LOW_USAGE_FRACTION = 0.50;
@@ -166,33 +167,32 @@ public final class FeatureExtractor {
     static double[] calculateFeatures(double[] v, LocalDate[] days,
                                       int[] lag7Index, int[] continuityBreaks) {
         int n = v.length;
-        double sum = 0, min = Double.POSITIVE_INFINITY, max = Double.NEGATIVE_INFINITY;
-        int zeroCount = 0;
-        for (double x : v) {
-            sum += x;
-            min = Math.min(min, x);
-            max = Math.max(max, x);
-            if (x == 0.0) zeroCount++;
-        }
-        double mean = sum / n;
-        double m2 = 0, m3 = 0;
-        for (double x : v) {
-            double diff = x - mean;
-            m2 += diff * diff;
-            m3 += diff * diff * diff;
-        }
-        m2 /= n;
-        m3 /= n;
-        double sd = Math.sqrt(m2);
-        double median, p10, p90;
+        if (n == 0) throw new IllegalArgumentException("Empty consumption series");
         double[] sorted = v.clone();
         Arrays.sort(sorted);
+        double min = sorted[0], max = sorted[n - 1];
+        if (min < 0 || !Double.isFinite(max)) throw new IllegalArgumentException("Invalid consumption");
+        int zeroCount = 0;
+        for (double x : v) if (x == 0) zeroCount++;
+
+        // Center in units of the observed range. Tiny but distinct readings remain distinct.
+        double[] centered = v.clone();
+        double range = max - min;
+        double mean = min + range * center(centered, min, range);
+        double m2 = 0, m3 = 0;
+        for (double x : centered) {
+            m2 += x * x;
+            m3 += x * x * x;
+        }
+        double sigma = Math.sqrt(m2 / n);
+        double sd = range * sigma;
+        double median, p10, p90;
         median = percentile(sorted, 0.50);
         p10 = percentile(sorted, 0.10);
         p90 = percentile(sorted, 0.90);
         double cv = mean > 0 ? sd / mean : 0;
         double par = mean > 0 ? max / mean : 0;
-        double skewness = sd > 0 ? m3 / (sd * sd * sd) : 0;
+        double skewness = sigma == 0 ? 0 : (m3 / n) / (sigma * sigma * sigma);
         double zeroRate = (double) zeroCount / n;
 
         // Least-squares trend per actual calendar day, not merely per column position.
@@ -203,35 +203,31 @@ public final class FeatureExtractor {
         double trendNum = 0, trendDen = 0;
         for (int i = 0; i < n; i++) {
             double dx = days[i].toEpochDay() - origin - timeMean;
-            trendNum += dx * (v[i] - mean);
+            trendNum += dx * centered[i];
             trendDen += dx * dx;
         }
-        double trend = trendDen > 0 ? trendNum / trendDen : 0;
+        double trend = trendDen > 0 ? (trendNum / trendDen) * range : 0;
 
         // Pearson correlation of observed dates exactly 7 calendar days apart.
-        double lagX = 0, lagY = 0;
         int pairs = 0;
-        for (int i = 0; i < n; i++) {
-            if (lag7Index[i] >= 0) {
-                lagX += v[i];
-                lagY += v[lag7Index[i]];
-                pairs++;
-            }
-        }
+        for (int index : lag7Index) if (index >= 0) pairs++;
         double lag = 0;
         if (pairs >= 2) {
-            lagX /= pairs;
-            lagY /= pairs;
-            double cov = 0, vx = 0, vy = 0;
-            for (int i = 0; i < n; i++) {
+            double[] x = new double[pairs], y = new double[pairs];
+            for (int i = 0, j = 0; i < n; i++) {
                 if (lag7Index[i] < 0) continue;
-                double x = v[i] - lagX;
-                double y = v[lag7Index[i]] - lagY;
-                cov += x * y;
-                vx += x * x;
-                vy += y * y;
+                x[j] = v[i];
+                y[j++] = v[lag7Index[i]];
             }
-            if (vx > 0 && vy > 0) lag = cov / Math.sqrt(vx * vy);
+            normalize(x);
+            normalize(y);
+            double cov = 0, vx = 0, vy = 0;
+            for (int i = 0; i < pairs; i++) {
+                cov += x[i] * y[i];
+                vx += x[i] * x[i];
+                vy += y[i] * y[i];
+            }
+            if (vx > 0 && vy > 0) lag = Math.clamp(cov / Math.sqrt(vx * vy), -1, 1);
         }
 
         // Calendar-based weekend/weekday consumption ratio.
@@ -265,26 +261,28 @@ public final class FeatureExtractor {
                 monthMeans.add(bucket[0] / bucket[1]);
         }
         double monthlyVariability = 0;
-        if (monthMeans.size() >= 2) {
-            double mu = 0;
-            for (double x : monthMeans) mu += x;
-            mu /= monthMeans.size();
-            double var = 0;
-            for (double x : monthMeans) var += (x - mu) * (x - mu);
-            var /= monthMeans.size();
-            if (mu > 0) monthlyVariability = Math.sqrt(var) / mu;
+        if (monthMeans.size() >= 2 && range != 0) {
+            double[] months = monthMeans.stream().mapToDouble(Double::doubleValue).toArray();
+            double mu = Arrays.stream(months).average().orElseThrow();
+            if (mu > 0) {
+                double variance = 0;
+                for (double x : months) variance += Math.pow((x - mu) / mu, 2);
+                monthlyVariability = Math.sqrt(variance / months.length);
+            }
         }
 
         // Largest relative drop from one 30-day period to the immediately following 30 days,
         // anywhere in the sequence. Skip 60-day windows containing missing calendar dates.
-        double[] prefix = new double[n + 1];
-        for (int i = 0; i < n; i++) prefix[i + 1] = prefix[i] + v[i];
         double maxRollingDrop = 0;
         for (int start = 0; start + 2 * WINDOW <= n; start++) {
             int end = start + 2 * WINDOW;
             if (continuityBreaks[end] != continuityBreaks[start + 1]) continue;
-            double previousMean = (prefix[start + WINDOW] - prefix[start]) / WINDOW;
-            double followingMean = (prefix[end] - prefix[start + WINDOW]) / WINDOW;
+            // Local sums avoid cancellation after a large earlier spike.
+            double previousMean = 0, followingMean = 0;
+            for (int j = start; j < start + WINDOW; j++) {
+                previousMean += v[j] / WINDOW;
+                followingMean += v[j + WINDOW] / WINDOW;
+            }
             if (previousMean > 0) {
                 double drop = (previousMean - followingMean) / previousMean;
                 maxRollingDrop = Math.max(maxRollingDrop, drop);
@@ -307,10 +305,31 @@ public final class FeatureExtractor {
             }
         }
 
-        return new double[]{mean, sd, min, max, median, cv, par,
+        double[] features = {mean, sd, min, max, median, cv, par,
                 skewness, p10, p90, zeroRate,
                 trend, lag, weekendWeekdayRatio, monthlyVariability,
                 maxRollingDrop, longestStreak};
+        for (double value : features) {
+            if (!Double.isFinite(value) || Math.abs(value) > Float.MAX_VALUE)
+                throw new IllegalArgumentException("Feature outside finite model range");
+        }
+        return features;
+    }
+
+    private static void normalize(double[] values) {
+        var stats = Arrays.stream(values).summaryStatistics();
+        center(values, stats.getMin(), stats.getMax() - stats.getMin());
+    }
+
+    private static double center(double[] values, double min, double range) {
+        if (range == 0) {
+            Arrays.fill(values, 0);
+            return 0;
+        }
+        for (int i = 0; i < values.length; i++) values[i] = (values[i] - min) / range;
+        double mean = Arrays.stream(values).average().orElseThrow();
+        for (int i = 0; i < values.length; i++) values[i] -= mean;
+        return mean;
     }
 
     /** Linear interpolation between adjacent sorted observations. */

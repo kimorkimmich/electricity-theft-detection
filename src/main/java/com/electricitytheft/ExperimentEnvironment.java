@@ -21,7 +21,32 @@ final class ExperimentEnvironment {
     static Map<String, Object> capture() {
         String commit = git("rev-parse", "--verify", "HEAD");
         String status = git("status", "--porcelain=v1", "--untracked-files=normal");
-        return Map.of(
+        var identity = new java.util.TreeMap<String, Object>();
+        String source = UNKNOWN, binary = UNKNOWN;
+        try {
+            Path pom = Path.of("pom.xml");
+            var files = tree(Path.of("src/main/java"), ".java");
+            files.put("pom.xml", DevelopmentDataAccess.fingerprint(pom));
+            source = ExperimentManifest.digest(ExperimentManifest.serialize(files));
+        } catch (IOException ignored) {
+            // A packaged application may run without the source checkout.
+        }
+        try {
+            var location = ExperimentEnvironment.class.getProtectionDomain().getCodeSource();
+            if (location != null) {
+                Path path = Path.of(location.getLocation().toURI());
+                binary = Files.isDirectory(path)
+                        ? ExperimentManifest.digest(ExperimentManifest.serialize(tree(path, ".class")))
+                        : DevelopmentDataAccess.fingerprint(path);
+            }
+        } catch (IOException | java.net.URISyntaxException | IllegalArgumentException ignored) {
+            // Unknown class loader or unavailable artifact.
+        }
+        identity.put("sourceSha256", source);
+        identity.put("compiledSha256", binary);
+        identity.put("executionClass", status != null && status.isEmpty() && commit != null
+                && !UNKNOWN.equals(source) && !UNKNOWN.equals(binary) ? "CLEAN_BUILD_CANDIDATE" : "DEVELOPMENT");
+        identity.putAll(Map.of(
                 "commit", commit != null && commit.matches("[0-9a-f]{40,64}") ? commit : UNKNOWN,
                 "dirty", status == null ? UNKNOWN : !status.isEmpty(),
                 "java", System.getProperty("java.runtime.version", UNKNOWN),
@@ -30,13 +55,25 @@ final class ExperimentEnvironment {
                 "osVersion", System.getProperty("os.version", UNKNOWN),
                 "arch", System.getProperty("os.arch", UNKNOWN),
                 "processors", Runtime.getRuntime().availableProcessors(),
-                "native", Map.of("nthread", "library default", "effectiveThreads", UNKNOWN,
+                "native", Map.of("nthread", Integer.toString(NativeFold.THREADS), "effectiveThreads", UNKNOWN,
                         "OMP_NUM_THREADS", threads(), "nativeVersion", UNKNOWN, "bitwiseVerified", false),
                 "dependencies", Map.of(
                         "xgboost4j", dependency(ml.dmlc.xgboost4j.java.XGBoost.class, "ml.dmlc", "xgboost4j_2.12"),
                         "commons-csv", dependency(CSVFormat.class, "org.apache.commons", "commons-csv"),
                         "jackson-core", dependency(JsonParser.class, "com.fasterxml.jackson.core", "jackson-core"),
-                        "jackson-databind", dependency(ObjectMapper.class, "com.fasterxml.jackson.core", "jackson-databind")));
+                        "jackson-databind", dependency(ObjectMapper.class, "com.fasterxml.jackson.core", "jackson-databind"))));
+        return Map.copyOf(identity);
+    }
+
+    private static Map<String, String> tree(Path root, String suffix) throws IOException {
+        var hashes = new java.util.TreeMap<String, String>();
+        try (var paths = Files.walk(root)) {
+            for (Path file : paths.filter(p -> p.toString().endsWith(suffix)).toList()) {
+                hashes.put(root.relativize(file).toString().replace('\\', '/'), DevelopmentDataAccess.fingerprint(file));
+            }
+        }
+        if (hashes.isEmpty()) throw new IOException("Empty artifact");
+        return hashes;
     }
 
     private static String threads() {

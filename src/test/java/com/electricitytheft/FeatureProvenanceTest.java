@@ -100,8 +100,8 @@ public class FeatureProvenanceTest {
         DevelopmentDataAccess access = fixture.open();
         Path capped = FeatureExtractor.extract(access, PreprocessingVariant.CAPPED);
         Path uncapped = FeatureExtractor.extract(access, PreprocessingVariant.UNCAPPED);
-        assertEquals("sgcc_development_features_capped_v1.csv", capped.getFileName().toString());
-        assertEquals("sgcc_development_features_uncapped_v1.csv", uncapped.getFileName().toString());
+        assertEquals("sgcc_development_features_capped_v2.csv", capped.getFileName().toString());
+        assertEquals("sgcc_development_features_uncapped_v2.csv", uncapped.getFileName().toString());
         List<String> original = Files.readAllLines(capped);
         assertEquals(11, original.size());
         assertEquals(17, XGBoostDataLoader.FEATURE_NAMES.length);

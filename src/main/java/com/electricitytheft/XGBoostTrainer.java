@@ -14,9 +14,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
-import ml.dmlc.xgboost4j.java.Booster;
-import ml.dmlc.xgboost4j.java.DMatrix;
-import ml.dmlc.xgboost4j.java.XGBoost;
 
 public class XGBoostTrainer {
 
@@ -46,7 +43,7 @@ public class XGBoostTrainer {
             double score
     ) {}
 
-    private record Metrics(
+    record Metrics(
             int tn,
             int fp,
             int fn,
@@ -66,19 +63,21 @@ public class XGBoostTrainer {
             Metrics metrics
     ) {}
 
-    private record TopKResult(
+    record TopKResult(
             int fold,
             double percentage,
             int totalCustomers,
             int totalFraud,
-            int k,
+            InclusiveTopK selection,
             int captured,
             int missed,
             double precision,
             double recall,
             double lift,
             double workloadReduction
-    ) {}
+    ) {
+        int k() { return selection.realizedK(); }
+    }
 
 
     // ==========================================
@@ -112,6 +111,7 @@ public class XGBoostTrainer {
         params.put("eval_metric", "aucpr");
 
         params.put("seed", 42);
+        params.put("nthread", NativeFold.THREADS);
         params.put("verbosity", 0);
 
         return params;
@@ -135,7 +135,7 @@ public class XGBoostTrainer {
 
     static ExperimentPlan plan(DevelopmentDataAccess access) {
         return ExperimentPlan.training("Pooled distinct-score sweep, max F1/F2 and recall constraints;"
-                + " per-fold round K by descending score",
+                + " per-fold round K of all consumers, descending score, include every cutoff tie",
                 Map.of("recallTargets", RECALL_TARGETS, "topFractions", TOP_PERCENTAGES,
                         "weightMultiplier", 1.0),
                 ExperimentPlan.folds(ExperimentPlan.classRatios(access), 1, BOOSTING_ROUNDS,
@@ -172,7 +172,7 @@ public class XGBoostTrainer {
 
             System.out.println("\n======================================");
             System.out.println(
-                    "FOLD " + (fold + 1) + "/" + NUM_FOLDS
+                    "FOLD " + (fold) + "/" + NUM_FOLDS
             );
             System.out.println("======================================");
 
@@ -253,60 +253,10 @@ public class XGBoostTrainer {
                     scalePosWeight
             );
 
-            DMatrix trainMatrix = null;
-            DMatrix validationMatrix = null;
-            Booster model = null;
-
-            try {
-
-                trainMatrix = createMatrix(training);
-
-                validationMatrix = createMatrix(validation);
-
-
-                // ==========================================
-                // XGBOOST HYPERPARAMETERS
-                // ==========================================
-
-                Map<String, Object> params = buildParameters(scalePosWeight);
-
-                Map<String, DMatrix> watches =
-                        new HashMap<>();
-
-
-                // ==========================================
-                // TRAIN MODEL
-                // ==========================================
-
-                run.checkFit(1, fold, BOOSTING_ROUNDS, params);
-                long trainStart = System.nanoTime();
-
-                model = XGBoost.train(
-                        trainMatrix,
-                        params,
-                        BOOSTING_ROUNDS,
-                        watches,
-                        null,
-                        null
-                );
-
-                double trainSeconds =
-                        (System.nanoTime() - trainStart) / 1e9;
-
+            try (var fit = run.fit(1, fold, BOOSTING_ROUNDS, buildParameters(scalePosWeight))) {
+                double trainSeconds = fit.trainingSeconds();
                 trainingTimes.add(trainSeconds);
-
-
-                // ==========================================
-                // VALIDATION PREDICTIONS
-                // ==========================================
-
-                long inferenceStart = System.nanoTime();
-
-                float[][] predictions =
-                        model.predict(validationMatrix);
-
-                double inferenceSeconds =
-                        (System.nanoTime() - inferenceStart) / 1e9;
+                double inferenceSeconds = fit.inferenceSeconds();
 
                 inferenceTimes.add(inferenceSeconds);
 
@@ -320,9 +270,9 @@ public class XGBoostTrainer {
 
                 for (int i = 0; i < validation.size(); i++) {
 
-                    scores[i] = predictions[i][0];
-
-                    labels[i] = validation.get(i).label;
+                    var prediction = fit.rows().get(i);
+                    scores[i] = prediction.score();
+                    labels[i] = prediction.label();
 
                     if (!Double.isFinite(scores[i])) {
                         throw new IllegalStateException(
@@ -336,7 +286,7 @@ public class XGBoostTrainer {
 
                     allPredictions.add(
                             new ValidationPrediction(
-                                    validation.get(i).consumerId,
+                            prediction.consumerId(),
                                     fold,
                                     labels[i],
                                     scores[i]
@@ -396,7 +346,7 @@ public class XGBoostTrainer {
                                     fold,
                                     scores,
                                     labels,
-                                    percentage
+                            percentage
                             );
 
                     allTopKResults.add(result);
@@ -432,19 +382,6 @@ public class XGBoostTrainer {
                         inferenceSeconds
                 );
 
-            } finally {
-
-                if (model != null) {
-                    model.dispose();
-                }
-
-                if (trainMatrix != null) {
-                    trainMatrix.dispose();
-                }
-
-                if (validationMatrix != null) {
-                    validationMatrix.dispose();
-                }
             }
         }
 
@@ -660,62 +597,10 @@ public class XGBoostTrainer {
 
 
     // ==========================================
-    // CREATE DMATRIX
-    // ==========================================
-
-    private static DMatrix createMatrix(
-            List<XGBoostDataLoader.Consumer> consumers
-    ) throws Exception {
-
-        int rows = consumers.size();
-
-        float[] data =
-                new float[rows * NUM_FEATURES];
-
-        float[] labels =
-                new float[rows];
-
-        for (int i = 0; i < rows; i++) {
-
-            XGBoostDataLoader.Consumer c =
-                    consumers.get(i);
-
-            if (c.features.length != NUM_FEATURES) {
-
-                throw new IllegalArgumentException(
-                        "Incorrect feature count for consumer " + i
-                );
-            }
-
-            System.arraycopy(
-                    c.features,
-                    0,
-                    data,
-                    i * NUM_FEATURES,
-                    NUM_FEATURES
-            );
-
-            labels[i] = c.label;
-        }
-
-        DMatrix matrix = new DMatrix(
-                data,
-                rows,
-                NUM_FEATURES,
-                Float.NaN
-        );
-
-        matrix.setLabel(labels);
-
-        return matrix;
-    }
-
-
-    // ==========================================
     // CALCULATE CLASSIFICATION METRICS
     // ==========================================
 
-    private static Metrics calculateMetrics(
+    static Metrics calculateMetrics(
             int tn,
             int fp,
             int fn,
@@ -835,7 +720,6 @@ public class XGBoostTrainer {
                         (Integer i) -> scores[i]
                 )
                 .reversed()
-                .thenComparingInt(i -> i)
         );
 
         return order;
@@ -852,7 +736,7 @@ public class XGBoostTrainer {
     ) {
 
         Integer[] order =
-                rankScores(scores);
+                rankScores(scores); // All tied scores enter the threshold together.
 
         int positives = 0;
 
@@ -1027,7 +911,7 @@ public class XGBoostTrainer {
     // TOP-K EVALUATION
     // ==========================================
 
-    private static TopKResult evaluateTopK(
+    static TopKResult evaluateTopK(
             int fold,
             double[] scores,
             int[] labels,
@@ -1050,14 +934,8 @@ public class XGBoostTrainer {
             }
         }
 
-        int k = Math.max(
-                1,
-                (int) Math.round(
-                        totalCustomers * percentage
-                )
-        );
-
-        k = Math.min(k, totalCustomers);
+        var selection = InclusiveTopK.all(totalCustomers, percentage, i -> scores[order[i]]);
+        int k = selection.realizedK();
 
         int captured = 0;
 
@@ -1094,7 +972,7 @@ public class XGBoostTrainer {
                 percentage,
                 totalCustomers,
                 totalFraud,
-                k,
+                selection,
                 captured,
                 missed,
                 precision,
@@ -1109,13 +987,13 @@ public class XGBoostTrainer {
     // TIE-AWARE AVERAGE PRECISION
     // ==========================================
 
-    private static double averagePrecision(
+    static double averagePrecision(
             double[] scores,
             int[] labels
     ) {
 
         Integer[] order =
-                rankScores(scores);
+                rankScores(scores); // AP uses complete tie groups.
 
         int positives = 0;
 
@@ -1196,7 +1074,7 @@ public class XGBoostTrainer {
 
         System.out.printf(
                 Locale.ROOT,
-                "Threshold: %.10f%n",
+                "Threshold: %.17g%n",
                 result.threshold()
         );
 
@@ -1535,8 +1413,8 @@ public class XGBoostTrainer {
                      )) {
 
             writer.write(
-                    "fold,top_percentage,total_customers,"
-                            + "total_fraud,k,captured,missed,"
+                    "fold,top_percent_of_all_consumers,total_customers,"
+                            + "total_fraud," + InclusiveTopK.FOLD_COLUMNS + ",captured,missed,"
                             + "precision_at_k,recall_at_k,"
                             + "lift_at_k,workload_reduction\n"
             );
@@ -1547,14 +1425,14 @@ public class XGBoostTrainer {
                         String.format(
                                 Locale.ROOT,
 
-                                "%d,%.2f,%d,%d,%d,%d,%d,"
+                                "%d,%.2f,%d,%d,%s,%d,%d,"
                                         + "%.8f,%.8f,%.8f,%.8f%n",
 
                                 r.fold(),
                                 r.percentage() * 100,
                                 r.totalCustomers(),
                                 r.totalFraud(),
-                                r.k(),
+                                r.selection().csv(),
                                 r.captured(),
                                 r.missed(),
                                 r.precision(),
@@ -1586,7 +1464,7 @@ public class XGBoostTrainer {
                      )) {
 
             writer.write(
-                    "top_percentage,"
+                    "top_percent_of_all_consumers,"
                             + "mean_precision,std_precision,"
                             + "mean_recall,std_recall,"
                             + "mean_lift,std_lift,"

@@ -31,6 +31,7 @@ public final class DevelopmentDataAccess {
     static final String OOF = "oof_predictions.csv";
     private static final Set<String> INPUTS = Set.of(ASSIGNMENTS, FEATURES, OOF,
             PreprocessingVariant.CAPPED.featureName(), PreprocessingVariant.UNCAPPED.featureName(),
+            PreprocessingVariant.CAPPED.legacyFeatureName(), PreprocessingVariant.UNCAPPED.legacyFeatureName(),
             "sgcc_development_capped.csv", "sgcc_development_uncapped.csv",
             "sgcc_development_raw.csv", "cascade_predictions.csv");
     private static final String PIN = "powerguard.development.manifestSha256";
@@ -83,12 +84,15 @@ public final class DevelopmentDataAccess {
         String variant = doc.path("featureVariant").asText("");
         featureFile = switch (variant) {
             case HISTORICAL_PROVENANCE -> FEATURES;
-            case "CAPPED" -> PreprocessingVariant.CAPPED.featureName();
-            case "UNCAPPED" -> PreprocessingVariant.UNCAPPED.featureName();
+            case "CAPPED", "UNCAPPED" -> {
+                var selected = PreprocessingVariant.valueOf(variant);
+                yield hashes.has(selected.legacyFeatureName()) ? selected.legacyFeatureName() : selected.featureName();
+            }
             default -> throw new IOException("Missing or invalid feature variant");
         };
         for (String name : List.of(FEATURES, PreprocessingVariant.CAPPED.featureName(),
-                PreprocessingVariant.UNCAPPED.featureName())) {
+                PreprocessingVariant.UNCAPPED.featureName(), PreprocessingVariant.CAPPED.legacyFeatureName(),
+                PreprocessingVariant.UNCAPPED.legacyFeatureName())) {
             require(!hashes.has(name) || name.equals(featureFile), "Feature variant mismatch");
         }
         if (population == DatasetPartitioner.ORIGINAL.development()) {

@@ -11,6 +11,10 @@ public enum PreprocessingVariant {
     }
 
     public String featureName() {
+        return "sgcc_development_features_" + name().toLowerCase(Locale.ROOT) + "_v" + FeatureExtractor.CALCULATION_VERSION + ".csv";
+    }
+
+    String legacyFeatureName() {
         return "sgcc_development_features_" + name().toLowerCase(Locale.ROOT) + "_v1.csv";
     }
 
