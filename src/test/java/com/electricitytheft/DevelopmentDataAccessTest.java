@@ -25,7 +25,9 @@ public class DevelopmentDataAccessTest {
 
     @Test
     public void shouldAcceptVerifiedDevelopmentPath() throws Exception {
-        assertEquals(f.root.resolve(FEATURES), f.open().verifyInput(f.root.resolve(FEATURES)));
+        try (var reader = f.open().verifyInput(f.root.resolve(FEATURES)).reader()) {
+            assertEquals(features().lines().toList(), reader.lines().toList());
+        }
     }
 
     @Test

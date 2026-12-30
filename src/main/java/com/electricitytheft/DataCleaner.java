@@ -65,12 +65,12 @@ public final class DataCleaner {
     }
 
     public static CleaningResult clean(DevelopmentDataAccess access) throws IOException {
-        Path input = access.input("sgcc_development_raw.csv");
+        var input = access.input("sgcc_development_raw.csv");
         String datePattern = "M/d/uuuu";
         DateTimeFormatter formatter = DateTimeFormatter.ofPattern(datePattern, Locale.US)
                 .withResolverStyle(ResolverStyle.STRICT);
         CleaningResult stats = new CleaningResult();
-        stats.input = input;
+        stats.input = input.source();
         Path work = access.newRun("cleaning");
         Path complete = work.resolve("complete");
         Path pending = Files.createDirectory(work.resolve("pending"));
@@ -84,7 +84,7 @@ public final class DataCleaner {
         CSVFormat fmt = CSVFormat.DEFAULT.builder().setIgnoreEmptyLines(true).get();
         Map<String, ConsumerSignature> seen = new HashMap<>();
 
-        try (Reader reader = Files.newBufferedReader(input, StandardCharsets.UTF_8);
+        try (Reader reader = input.reader();
              CSVParser parser = fmt.parse(reader);
              Writer cappedOut = Files.newBufferedWriter(pending.resolve(stats.cleaned.getFileName()), StandardCharsets.UTF_8,
                      StandardOpenOption.CREATE_NEW);

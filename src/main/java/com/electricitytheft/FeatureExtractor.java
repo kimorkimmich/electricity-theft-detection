@@ -41,26 +41,36 @@ public final class FeatureExtractor {
 
     public static Path extract(DevelopmentDataAccess access, PreprocessingVariant variant)
             throws IOException {
-        if (variant == null) throw new IllegalArgumentException("Choose CAPPED or UNCAPPED.");
-        Path source = access.input(variant.inputName());
-        Path destination = access.output(variant.featureName());
-        Path staged = access.newRun("extract").resolve(variant.featureName() + ".partial");
-        writeFeatures(access, source, staged);
-        return Files.move(staged, destination);
+        return extractForPreview(access, variant).source();
     }
 
-    private static void writeFeatures(DevelopmentDataAccess access, Path source, Path destination)
+    // The desktop preview must consume the bytes emitted by this extraction.
+    static VerifiedInput extractForPreview(DevelopmentDataAccess access, PreprocessingVariant variant)
+            throws IOException {
+        if (variant == null) throw new IllegalArgumentException("Choose CAPPED or UNCAPPED.");
+        var source = access.input(variant.inputName());
+        Path destination = access.output(variant.featureName());
+        Path staged = access.newRun("extract").resolve(variant.featureName() + ".partial");
+        var digest = DevelopmentDataAccess.sha256();
+        writeFeatures(access, source, staged, digest);
+        Files.move(staged, destination);
+        return VerifiedInput.capture(destination, java.util.HexFormat.of().formatHex(digest.digest()));
+    }
+
+    private static void writeFeatures(DevelopmentDataAccess access, VerifiedInput source, Path destination,
+                                      java.security.MessageDigest digest)
             throws IOException {
         String datePattern = "M/d/uuuu";
         DateTimeFormatter dateFormat = DateTimeFormatter.ofPattern(datePattern, Locale.US)
                 .withResolverStyle(ResolverStyle.STRICT);
         CSVFormat csvFormat = CSVFormat.DEFAULT;
 
-        try (Reader reader = Files.newBufferedReader(source, StandardCharsets.UTF_8);
+        try (Reader reader = source.reader();
              CSVParser parser = csvFormat.builder()
                      .setHeader().setSkipHeaderRecord(true).get().parse(reader);
-             Writer writer = Files.newBufferedWriter(destination, StandardCharsets.UTF_8,
-                     StandardOpenOption.CREATE_NEW);
+             var stream = new java.security.DigestOutputStream(
+                     Files.newOutputStream(destination, StandardOpenOption.CREATE_NEW), digest);
+             Writer writer = new java.io.BufferedWriter(new java.io.OutputStreamWriter(stream, StandardCharsets.UTF_8));
              CSVPrinter csv = new CSVPrinter(writer, csvFormat)) {
 
             Map<String, Integer> columns = parser.getHeaderMap();

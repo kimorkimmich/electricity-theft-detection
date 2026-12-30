@@ -7,8 +7,6 @@ import java.awt.Font;
 import java.awt.GridLayout;
 import java.io.BufferedReader;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -126,8 +124,7 @@ public class DatasetPanel extends JPanel {
         long missingCells = 0;
         int previewRows = 0;
 
-        try (BufferedReader reader = Files.newBufferedReader(
-                DevelopmentDataAccess.open().verifyInput(file), StandardCharsets.UTF_8)) {
+        try (BufferedReader reader = DevelopmentDataAccess.open().verifyInput(file).reader()) {
 
             String headerLine = reader.readLine();
 

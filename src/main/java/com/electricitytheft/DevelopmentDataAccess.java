@@ -35,11 +35,14 @@ public final class DevelopmentDataAccess {
             "sgcc_development_capped.csv", "sgcc_development_uncapped.csv",
             "sgcc_development_raw.csv", "cascade_predictions.csv");
     private static final String PIN = "powerguard.development.manifestSha256";
+    // Phase 1C issuance record confirmed during R2. A new release needs independent approval.
+    static final String PHASE_1C_PIN = "0b50901bae63f81c545b29f647c7583de2d565edb516151f709558c9ee079162";
     public static final String HISTORICAL_PROVENANCE = "UNVERIFIED";
 
     public record Assignment(int label, int fold) {}
 
     private final Path root;
+    private final boolean staging;
     private final String trustedPin;
     private final JsonNode metadata;
     private final JsonNode hashes;
@@ -47,24 +50,40 @@ public final class DevelopmentDataAccess {
     private final Map<String, Assignment> assignments;
 
     public static DevelopmentDataAccess open() throws IOException {
+        String pin = System.getProperty(PIN);
+        require(PHASE_1C_PIN.equals(pin), "Missing or unapproved Phase 1C manifest fingerprint");
         return new DevelopmentDataAccess(Path.of("dataset", "isolated", "development"),
-                System.getProperty(PIN), 36_012);
+                pin, DatasetPartitioner.ORIGINAL.development());
     }
 
-    // Package-private for isolated synthetic tests. No runtime override of population size.
+    // Package-private for isolated synthetic tests. Real-sized releases must match the issuance record.
     DevelopmentDataAccess(Path directory, String pin, int population) throws IOException {
+        this(directory, pin, population, false);
+    }
+
+    // Only the offline partitioner constructs intermediate manifests. They cannot start experiments.
+    static DevelopmentDataAccess staging(Path directory, String pin, int population) throws IOException {
+        Path parent = directory.toAbsolutePath().normalize().getParent();
+        require(parent != null && parent.getNameCount() >= 2 && parent.getFileName().toString().equals("pending")
+                && parent.getParent().getFileName().toString().startsWith(".preparation-"), "Invalid preparation path");
+        return new DevelopmentDataAccess(directory, pin, population, true);
+    }
+
+    private DevelopmentDataAccess(Path directory, String pin, int population, boolean staging) throws IOException {
+        this.staging = staging;
+        require(staging || population != DatasetPartitioner.ORIGINAL.development() || PHASE_1C_PIN.equals(pin),
+                "Manifest fingerprint differs from approved Phase 1C release");
         require(validDigest(pin), "Missing or invalid external manifest pin: " + PIN);
         trustedPin = pin;
         root = directory.toAbsolutePath().normalize();
         checkDirectory(root);
-        Path manifest = regular(MANIFEST);
-        byte[] bytes = Files.readAllBytes(manifest);
-        MessageDigest digest = sha256();
-        require(HexFormat.of().formatHex(digest.digest(bytes)).equals(pin),
-                "Untrusted development manifest");
-        JsonNode doc = new ObjectMapper()
-                .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
-                .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(bytes);
+        var manifest = VerifiedInput.capture(root.resolve(MANIFEST), pin);
+        JsonNode doc;
+        try (var reader = manifest.reader()) {
+            doc = new ObjectMapper()
+                    .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+                    .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(reader);
+        }
         require(doc != null && doc.isObject()
                 && "development".equals(doc.path("partition").textValue())
                 && doc.path("version").isInt() && doc.path("version").intValue() == 1
@@ -108,7 +127,7 @@ public final class DevelopmentDataAccess {
                     && hashes.get(ASSIGNMENTS).equals(doc.path("oofAssignmentSha256")),
                     "OOF lineage differs from active features or assignments");
         }
-        assignments = readAssignments(input(ASSIGNMENTS), population);
+        assignments = readAssignments(captureInput(ASSIGNMENTS), population);
     }
 
     public Map<String, Assignment> assignments() {
@@ -117,10 +136,11 @@ public final class DevelopmentDataAccess {
 
     // Only report digests after revalidating the files against the original external pin.
     Map<String, Object> experimentInputs() throws IOException {
-        require(trustedPin.equals(fingerprint(regular(MANIFEST))), "Development manifest changed");
+        require(!staging, "Preparation inputs cannot start experiments");
+        VerifiedInput.capture(root.resolve(MANIFEST), trustedPin);
         require(!FEATURES.equals(featureFile), "Historical features cannot start experiments");
-        input(ASSIGNMENTS);
-        features();
+        captureInput(ASSIGNMENTS);
+        captureInput(featureFile);
         return Map.of("partition", "development", "manifestSha256", trustedPin,
                 "sourceRawSha256", metadata.path("sourceRawSha256").asText("UNAVAILABLE"),
                 "sourceSplitSha256", metadata.path("sourceSplitSha256").asText("UNAVAILABLE"),
@@ -140,34 +160,35 @@ public final class DevelopmentDataAccess {
         return dir;
     }
 
-    public Path features() throws IOException {
+    public VerifiedInput features() throws IOException {
         return input(featureFile);
     }
 
-    public Path predictions() throws IOException {
+    public VerifiedInput predictions() throws IOException {
         features(); // Recheck the input fingerprint as well as the pinned OOF lineage.
-        return input(OOF);
+        return captureInput(OOF);
     }
 
-    public Path input(String name) throws IOException {
+    public VerifiedInput input(String name) throws IOException {
+        VerifiedInput.capture(root.resolve(MANIFEST), trustedPin);
+        return captureInput(name);
+    }
+
+    private VerifiedInput captureInput(String name) throws IOException {
         require(name != null && INPUTS.contains(name) && hashes.has(name),
                 "Unapproved or unprovisioned input");
-        Path path = regular(name);
-        require(fingerprint(path).equals(hashes.get(name).textValue()),
-                "Development input fingerprint mismatch: " + name);
-        if (!name.equals(ASSIGNMENTS)) {
-            validateMembership(path, name);
-        }
-        return path;
+        VerifiedInput snapshot = VerifiedInput.capture(root.resolve(name), hashes.get(name).textValue());
+        if (!name.equals(ASSIGNMENTS)) validateMembership(snapshot, name);
+        return snapshot;
     }
 
-    private void validateMembership(Path path, String name) throws IOException {
+    private void validateMembership(VerifiedInput snapshot, String name) throws IOException {
         boolean oof = name.equals(OOF);
         boolean cascade = name.equals("cascade_predictions.csv");
         String id = oof ? "consumer_id" : "CONS_NO";
         String label = oof ? "actual_label" : cascade ? "TRUE_LABEL" : "FLAG";
         var remaining = new HashMap<>(assignments);
-        try (var reader = Files.newBufferedReader(path);
+        try (var reader = snapshot.reader();
                 var csv = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true)
                         .setIgnoreEmptyLines(false).get().parse(reader)) {
             var columns = csv.getHeaderNames();
@@ -199,26 +220,18 @@ public final class DevelopmentDataAccess {
         return HexFormat.of().formatHex(digest.digest());
     }
 
-    public Path verifyInput(Path path) throws IOException {
+    public VerifiedInput verifyInput(Path path) throws IOException {
         require(path != null && path.getFileName() != null
                 && path.toAbsolutePath().equals(root.resolve(path.getFileName())),
                 "Input must be directly inside the development directory");
         return input(path.getFileName().toString());
     }
 
-    private Path regular(String name) throws IOException {
-        checkDirectory(root);
-        Path path = root.resolve(name);
-        require(Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
-                && path.toRealPath().equals(path), "Missing or linked input: " + name);
-        return path;
-    }
-
     static void checkDirectory(Path directory) throws IOException {
         require(Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)
                 && directory.toRealPath().equals(directory), "Missing or redirected directory");
         for (Path p = directory; p != null; p = p.getParent()) {
-            require(!Files.isSymbolicLink(p), "Linked directory");
+            require(Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS), "Linked or invalid directory component");
         }
     }
 
@@ -246,11 +259,11 @@ public final class DevelopmentDataAccess {
         return Files.createTempDirectory(generated(), name + "-");
     }
 
-    private static Map<String, Assignment> readAssignments(Path path, int population)
+    private static Map<String, Assignment> readAssignments(VerifiedInput snapshot, int population)
             throws IOException {
         Map<String, Assignment> records = new HashMap<>();
         boolean[][] coverage = new boolean[5][2];
-        try (Reader reader = Files.newBufferedReader(path);
+        try (Reader reader = snapshot.reader();
                 CSVParser csv = CSVFormat.DEFAULT.builder().setHeader()
                         .setSkipHeaderRecord(true).get().parse(reader)) {
             require(csv.getHeaderNames().equals(List.of("CONS_NO", "FLAG", "SPLIT", "CV_FOLD")),

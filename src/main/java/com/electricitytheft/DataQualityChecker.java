@@ -27,7 +27,7 @@ public class DataQualityChecker {
 
         PreprocessingVariant variant = PreprocessingVariant.fromArgs(args);
         DevelopmentDataAccess access = DevelopmentDataAccess.open();
-        Path input = access.input(variant.inputName());
+        var input = access.input(variant.inputName());
         Path output = access.output("quality_" + variant.inputName());
 
         var remaining = new java.util.HashMap<>(access.assignments());
@@ -44,8 +44,7 @@ public class DataQualityChecker {
         long totalZeros = 0;
 
         try (
-            Reader reader = Files.newBufferedReader(
-                    input, StandardCharsets.UTF_8);
+            Reader reader = input.reader();
 
             CSVParser parser =
                     CSVFormat.DEFAULT.parse(reader);

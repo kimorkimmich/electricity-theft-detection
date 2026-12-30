@@ -918,8 +918,9 @@ public class App extends JFrame {
 
             @Override
             protected LoadResult doInBackground() throws IOException {
-                features = FeatureExtractor.extract(DevelopmentDataAccess.open(), variant);
-                return parseDataset(features);
+                var preview = FeatureExtractor.extractForPreview(DevelopmentDataAccess.open(), variant);
+                features = preview.source();
+                return parseDataset(preview);
             }
 
             @Override
@@ -1065,15 +1066,14 @@ public class App extends JFrame {
 
     // FEATURE CSV PARSING
 
-    private LoadResult parseDataset(Path path)
+    private LoadResult parseDataset(VerifiedInput preview)
             throws IOException {
 
         LoadResult result = new LoadResult();
         Set<String> seen = new HashSet<>();
 
         try (
-            Reader reader = Files.newBufferedReader(
-                    path, StandardCharsets.UTF_8);
+            Reader reader = preview.reader();
 
             CSVParser parser = CSVFormat.DEFAULT
                     .builder()
@@ -1419,7 +1419,7 @@ public class App extends JFrame {
 
     private void importPredictions(DevelopmentDataAccess access)
             throws IOException {
-        Path path = access.input("cascade_predictions.csv");
+        var input = access.input("cascade_predictions.csv");
         Set<String> remaining = new HashSet<>(access.assignments().keySet());
 
         DefaultTableModel tmp = model(
@@ -1440,8 +1440,7 @@ public class App extends JFrame {
         int records = 0;
 
         try (
-            Reader r = Files.newBufferedReader(
-                    path, StandardCharsets.UTF_8);
+            Reader r = input.reader();
 
             CSVParser parser = CSVFormat.DEFAULT
                     .builder()
@@ -1629,7 +1628,7 @@ public class App extends JFrame {
 
         status.setText(
                 "Prediction results imported: "
-                        + path.getFileName());
+                        + input.source().getFileName());
     }
 
     private static double ratio(long a, long b) {

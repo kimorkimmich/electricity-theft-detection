@@ -49,8 +49,9 @@ public class DatasetPartitionerTest {
                 Files.readAllLines(root.resolve("isolated/holdout/sgcc_holdout_raw.csv")));
         assertEquals(List.of("CONS_NO,FLAG,SPLIT,CV_FOLD", "H,1,test,"),
                 Files.readAllLines(root.resolve("isolated/holdout/sgcc_holdout_assignments.csv")));
-        assertEquals(raw().replace("99,1,H,1\n,,excluded,0\n", "").lines().toList(),
-                Files.readAllLines(access.input(DatasetPartitioner.DEV_RAW)));
+        try (var reader = access.input(DatasetPartitioner.DEV_RAW).reader()) {
+            assertEquals(raw().replace("99,1,H,1\n,,excluded,0\n", "").lines().toList(), reader.lines().toList());
+        }
         assertEquals(10, XGBoostDataLoader.loadDevelopment(access).size());
         for (int i = 0; i < 10; i++) {
             assertEquals(new DevelopmentDataAccess.Assignment(i % 2, i / 2), access.assignments().get("C" + i));
@@ -71,8 +72,9 @@ public class DatasetPartitionerTest {
             var changed = prepare(inputs(raw().replace("99,", "999999,"), SPLIT), variant);
             for (String name : List.of(ASSIGN, DatasetPartitioner.DEV_RAW, variant.featureName(),
                     PreprocessingVariant.CAPPED.inputName(), PreprocessingVariant.UNCAPPED.inputName())) {
-                assertEquals(-1L, Files.mismatch(a.resolve("isolated/development").resolve(name),
-                        changed.input(name)));
+                try (var reader = changed.input(name).reader()) {
+                    assertEquals(Files.readAllLines(a.resolve("isolated/development").resolve(name)), reader.lines().toList());
+                }
             }
             assertEquals(-1L, Files.mismatch(a.resolve("isolated/holdout/sgcc_holdout_raw.csv"),
                     b.resolve("isolated/holdout/sgcc_holdout_raw.csv")));

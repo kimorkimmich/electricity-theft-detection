@@ -3,8 +3,6 @@ package com.electricitytheft;
 
 import java.io.IOException;
 import java.io.Reader;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -26,8 +24,7 @@ public class DataLoader {
         List<String[]> rows = new ArrayList<>();
 
         try (
-            Reader reader = Files.newBufferedReader(
-                    DevelopmentDataAccess.open().verifyInput(filePath), StandardCharsets.UTF_8);
+            Reader reader = DevelopmentDataAccess.open().verifyInput(filePath).reader();
 
             CSVParser parser =
                     CSVFormat.DEFAULT.parse(reader)

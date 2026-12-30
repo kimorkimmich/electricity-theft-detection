@@ -208,7 +208,7 @@ public final class DatasetPartitioner {
         doc.put("sha256", hashes);
         Path manifest = dev.resolve(DevelopmentDataAccess.MANIFEST);
         Files.write(manifest, new ObjectMapper().writeValueAsBytes(doc));
-        return new DevelopmentDataAccess(dev, DevelopmentDataAccess.fingerprint(manifest), source.development());
+        return DevelopmentDataAccess.staging(dev, DevelopmentDataAccess.fingerprint(manifest), source.development());
     }
 
     private static void check(boolean ok, String message) throws IOException {

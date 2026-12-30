@@ -2,7 +2,6 @@ package com.electricitytheft;
 
 import java.io.IOException;
 import java.io.Reader;
-import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -58,7 +57,7 @@ public class XGBoostDataLoader {
     static List<Consumer> loadDevelopment(DevelopmentDataAccess access) throws IOException {
         List<String> header = new ArrayList<>(List.of("CONS_NO", "FLAG"));
         header.addAll(List.of(FEATURE_NAMES));
-        return readRows(Files.newBufferedReader(access.features()), access.assignments(), header,
+        return readRows(access.features().reader(), access.assignments(), header,
                 (row, id, assignment) -> {
                     if (parseLabel(row.get("FLAG")) != assignment.label()) {
                         throw new IOException("Development feature label mismatch.");
@@ -72,7 +71,7 @@ public class XGBoostDataLoader {
     }
 
     static List<Prediction> loadPredictions(DevelopmentDataAccess access) throws IOException {
-        return readPredictions(access, Files.newBufferedReader(access.predictions()));
+        return readPredictions(access, access.predictions().reader());
     }
 
     static List<Prediction> readPredictions(DevelopmentDataAccess access, Reader input) throws IOException {

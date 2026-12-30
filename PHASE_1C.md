@@ -60,6 +60,12 @@ area private. Cleaning reports contain staging paths from before publication.
 
 ## Development
 
+The layout above describes the issued Phase 1C release. R1 generates separate
+v2 features. R2 still admits only the independently recorded Phase 1C manifest
+in normal development. The caller must supply the matching external pin.
+Provisioning never rotates that approval. A future release requires separate
+review of its provenance, digest and code change before it can be used.
+
 Capture the printed manifest digest at preparation time in a separate trusted
 record. Supply it as `-Dpowerguard.development.manifestSha256=<trusted digest>`
 to the development JVM or Maven exec:java invocation. Never self-pin from a
@@ -68,9 +74,17 @@ or authorized final evaluation accounts using filesystem permissions. Give the
 development process read-only provisioned inputs and write access to generated/
 only. The application does not configure OS permissions or OneDrive sharing.
 
-Use DevelopmentDataAccess.open() for all development consumers, including future
-sequence loaders. Read the selected series via access.input(variant.inputName())
-and join IDs to access.assignments(). Interpolation, edge filling, mean-plus-two-SD
+Use `DevelopmentDataAccess.open()` for all development consumers. Open a reader
+with `try (var reader = access.input(variant.inputName()).reader())` and join IDs
+to `access.assignments()`. Each verified input owns a private in-memory snapshot.
+Parse only that snapshot. Paths in reports are for identification. The manifest
+limit is 1 MiB and the per-input limit is 256 MiB. Budget heap for the largest
+input and parsing overhead. On Windows use a local volume supporting single-link
+verification with System32 fsutil. An unavailable link check fails closed.
+Pre-create the generated directory with a separate write grant when provisioning
+a read-only development parent. Do not give development write access to its inputs.
+
+Interpolation, edge filling, mean-plus-two-SD
 capping and feature calculations are local to a single consumer. Any future learned
 imputer, scaler or selector must fit only on training IDs for each validation fold.
 No learned preprocessing is currently needed.
