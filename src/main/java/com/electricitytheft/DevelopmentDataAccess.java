@@ -44,7 +44,7 @@ public final class DevelopmentDataAccess {
     private final Map<String, Assignment> assignments;
 
     public static DevelopmentDataAccess open() throws IOException {
-        return new DevelopmentDataAccess(Path.of("dataset", "development"),
+        return new DevelopmentDataAccess(Path.of("dataset", "isolated", "development"),
                 System.getProperty(PIN), 36_012);
     }
 
@@ -87,6 +87,13 @@ public final class DevelopmentDataAccess {
                 PreprocessingVariant.UNCAPPED.featureName())) {
             require(!hashes.has(name) || name.equals(featureFile), "Feature variant mismatch");
         }
+        if (population == DatasetPartitioner.ORIGINAL.development()) {
+            var original = DatasetPartitioner.ORIGINAL;
+            require(original.developmentHash().equals(hashes.path(ASSIGNMENTS).asText())
+                    && original.rawHash().equals(doc.path("sourceRawSha256").asText())
+                    && original.splitHash().equals(doc.path("sourceSplitSha256").asText())
+                    && !featureFile.equals(FEATURES), "Unverified preparation or changed split");
+        }
         if (hashes.has(OOF)) {
             require(hashes.has(featureFile) && hashes.has(ASSIGNMENTS)
                     && hashes.get(featureFile).equals(doc.path("oofFeatureSha256"))
@@ -113,6 +120,42 @@ public final class DevelopmentDataAccess {
         require(name != null && INPUTS.contains(name) && hashes.has(name),
                 "Unapproved or unprovisioned input");
         Path path = regular(name);
+        require(fingerprint(path).equals(hashes.get(name).textValue()),
+                "Development input fingerprint mismatch: " + name);
+        if (!name.equals(ASSIGNMENTS)) {
+            validateMembership(path, name);
+        }
+        return path;
+    }
+
+    private void validateMembership(Path path, String name) throws IOException {
+        boolean oof = name.equals(OOF);
+        boolean cascade = name.equals("cascade_predictions.csv");
+        String id = oof ? "consumer_id" : "CONS_NO";
+        String label = oof ? "actual_label" : cascade ? "TRUE_LABEL" : "FLAG";
+        var remaining = new HashMap<>(assignments);
+        try (var reader = Files.newBufferedReader(path);
+                var csv = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true)
+                        .setIgnoreEmptyLines(false).get().parse(reader)) {
+            var columns = csv.getHeaderNames();
+            require(columns.size() == csv.getHeaderMap().size() && columns.contains(id)
+                    && (cascade || columns.contains(label)) && (!oof || columns.contains("fold")),
+                    "Invalid development columns");
+            for (var row : csv) {
+                require(row.isConsistent(), "Invalid development row width");
+                Assignment expected = remaining.remove(row.get(id));
+                require(expected != null && (!columns.contains(label)
+                        || row.get(label).equals(Integer.toString(expected.label())))
+                        && (!oof || row.get("fold").equals(Integer.toString(expected.fold()))),
+                        "Consumer or label differs from the frozen development split.");
+            }
+        } catch (java.io.UncheckedIOException ex) {
+            throw new IOException("Invalid development CSV", ex);
+        }
+        require(remaining.isEmpty(), "Incomplete development cohort");
+    }
+
+    static String fingerprint(Path path) throws IOException {
         MessageDigest digest = sha256();
         try (InputStream in = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
             byte[] buffer = new byte[65536];
@@ -120,9 +163,7 @@ public final class DevelopmentDataAccess {
                 digest.update(buffer, 0, n);
             }
         }
-        require(HexFormat.of().formatHex(digest.digest()).equals(hashes.get(name).textValue()),
-                "Development input fingerprint mismatch: " + name);
-        return path;
+        return HexFormat.of().formatHex(digest.digest());
     }
 
     public Path verifyInput(Path path) throws IOException {
@@ -140,7 +181,7 @@ public final class DevelopmentDataAccess {
         return path;
     }
 
-    private static void checkDirectory(Path directory) throws IOException {
+    static void checkDirectory(Path directory) throws IOException {
         require(Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)
                 && directory.toRealPath().equals(directory), "Missing or redirected directory");
         for (Path p = directory; p != null; p = p.getParent()) {

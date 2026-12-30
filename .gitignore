@@ -8,6 +8,27 @@ dataset/
 *.csv
 *.xlsx
 *.xls
+*.xlsm
+*.tsv
+*.csv.*
+*.parquet
+*.npy
+*.npz
+results/
+models/
+artifacts/
+*.model
+*.bin
+*.ubj
+*.xgb
+*.onnx
+*.ser
+*.zip
+*.json
+*.jsonl
+*.log
+*.partial
+*.code-workspace
 
 # Java IDE files
 .vscode/
