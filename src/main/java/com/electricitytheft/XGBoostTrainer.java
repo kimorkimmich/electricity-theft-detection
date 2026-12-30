@@ -40,6 +40,7 @@ public class XGBoostTrainer {
     // ==========================================
 
     private record ValidationPrediction(
+            String consumerId,
             int fold,
             int actual,
             double score
@@ -84,6 +85,38 @@ public class XGBoostTrainer {
     // MAIN METHOD
     // ==========================================
 
+    private static Map<String, Object> buildParameters(double scalePosWeight) {
+        Map<String, Object> params =
+                new HashMap<>();
+
+        params.put("objective", "binary:logistic");
+        params.put("booster", "gbtree");
+        params.put("tree_method", "hist");
+
+        params.put("max_depth", 5);
+        params.put("eta", 0.05);
+        params.put("min_child_weight", 1);
+
+        params.put("subsample", 0.8);
+        params.put("colsample_bytree", 0.8);
+
+        params.put("gamma", 0.0);
+        params.put("lambda", 1.0);
+        params.put("alpha", 0.0);
+
+        params.put(
+                "scale_pos_weight",
+                scalePosWeight
+        );
+
+        params.put("eval_metric", "aucpr");
+
+        params.put("seed", 42);
+        params.put("verbosity", 0);
+
+        return params;
+    }
+
     public static void main(String[] args) throws Exception {
 
         System.out.println("======================================");
@@ -96,9 +129,23 @@ public class XGBoostTrainer {
         System.out.println("Threshold selection: DATA DRIVEN");
 
         DevelopmentDataAccess access = DevelopmentDataAccess.open();
+        ExperimentRun.execute(access, ExperimentRun.Type.BASELINE, plan(access),
+                run -> perform(access, run));
+    }
+
+    static ExperimentPlan plan(DevelopmentDataAccess access) {
+        return ExperimentPlan.training("Pooled distinct-score sweep, max F1/F2 and recall constraints;"
+                + " per-fold round K by descending score",
+                Map.of("recallTargets", RECALL_TARGETS, "topFractions", TOP_PERCENTAGES,
+                        "weightMultiplier", 1.0),
+                ExperimentPlan.folds(ExperimentPlan.classRatios(access), 1, BOOSTING_ROUNDS,
+                        XGBoostTrainer::buildParameters));
+    }
+
+    private static void perform(DevelopmentDataAccess access, ExperimentRun run) throws Exception {
+        Path outputDir = run.artifacts();
         List<XGBoostDataLoader.Consumer> development =
                 XGBoostDataLoader.loadDevelopment(access);
-        Path outputDir = access.newRun("threshold_optimization");
         System.out.println("Development consumers: " + development.size());
 
         List<ValidationPrediction> allPredictions =
@@ -221,33 +268,7 @@ public class XGBoostTrainer {
                 // XGBOOST HYPERPARAMETERS
                 // ==========================================
 
-                Map<String, Object> params =
-                        new HashMap<>();
-
-                params.put("objective", "binary:logistic");
-                params.put("booster", "gbtree");
-                params.put("tree_method", "hist");
-
-                params.put("max_depth", 5);
-                params.put("eta", 0.05);
-                params.put("min_child_weight", 1);
-
-                params.put("subsample", 0.8);
-                params.put("colsample_bytree", 0.8);
-
-                params.put("gamma", 0.0);
-                params.put("lambda", 1.0);
-                params.put("alpha", 0.0);
-
-                params.put(
-                        "scale_pos_weight",
-                        scalePosWeight
-                );
-
-                params.put("eval_metric", "aucpr");
-
-                params.put("seed", 42);
-                params.put("verbosity", 0);
+                Map<String, Object> params = buildParameters(scalePosWeight);
 
                 Map<String, DMatrix> watches =
                         new HashMap<>();
@@ -257,6 +278,7 @@ public class XGBoostTrainer {
                 // TRAIN MODEL
                 // ==========================================
 
+                run.checkFit(1, fold, BOOSTING_ROUNDS, params);
                 long trainStart = System.nanoTime();
 
                 model = XGBoost.train(
@@ -314,6 +336,7 @@ public class XGBoostTrainer {
 
                     allPredictions.add(
                             new ValidationPrediction(
+                                    validation.get(i).consumerId,
                                     fold,
                                     labels[i],
                                     scores[i]
@@ -1473,7 +1496,7 @@ public class XGBoostTrainer {
                      )) {
 
             writer.write(
-                    "fold,actual_label,theft_score\n"
+                    "consumer_id,fold,actual_label,theft_score\n"
             );
 
             for (ValidationPrediction p : predictions) {
@@ -1481,7 +1504,8 @@ public class XGBoostTrainer {
                 writer.write(
                         String.format(
                                 Locale.ROOT,
-                                "%d,%d,%.17g%n",
+                                "\"%s\",%d,%d,%.17g%n",
+                                p.consumerId().replace("\"", "\"\""),
 
                                 p.fold(),
                                 p.actual(),

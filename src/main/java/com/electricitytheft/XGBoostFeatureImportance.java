@@ -14,6 +14,7 @@ import ml.dmlc.xgboost4j.java.XGBoost;
 public class XGBoostFeatureImportance {
 
     private static final int NUM_FOLDS = 5;
+    private static final double WEIGHT_MULTIPLIER = 0.1;
     private static final int BOOSTING_ROUNDS = 150;
 
     private static final String[] FEATURE_NAMES =
@@ -35,9 +36,21 @@ public class XGBoostFeatureImportance {
         Locale.setDefault(Locale.US);
 
         DevelopmentDataAccess access = DevelopmentDataAccess.open();
+        ExperimentRun.execute(access, ExperimentRun.Type.IMPORTANCE, plan(access),
+                run -> perform(access, run));
+    }
+
+    static ExperimentPlan plan(DevelopmentDataAccess access) {
+        return ExperimentPlan.training("Normalize gain, weight and cover within each fold; aggregate across folds",
+                Map.of("weightMultiplier", WEIGHT_MULTIPLIER),
+                ExperimentPlan.folds(ExperimentPlan.classRatios(access), 94, BOOSTING_ROUNDS,
+                        ratio -> buildParameters(ratio * WEIGHT_MULTIPLIER)));
+    }
+
+    private static void perform(DevelopmentDataAccess access, ExperimentRun run) throws Exception {
+        Path outputDir = run.artifacts();
         List<XGBoostDataLoader.Consumer> development =
                 XGBoostDataLoader.loadDevelopment(access);
-        Path outputDir = access.newRun("feature_importance");
 
         System.out.println(
                 "========================================");
@@ -92,7 +105,7 @@ public class XGBoostFeatureImportance {
                     (double) negatives / positives;
 
             double scalePosWeight =
-                    classRatio * 0.1;
+                    classRatio * WEIGHT_MULTIPLIER;
 
             System.out.printf(
                     "%nFold %d | Training: %d"
@@ -111,6 +124,7 @@ public class XGBoostFeatureImportance {
                 Map<String, Object> params =
                         buildParameters(scalePosWeight);
 
+                run.checkFit(94, fold, BOOSTING_ROUNDS, params);
                 model = XGBoost.train(
                         trainMatrix,
                         params,

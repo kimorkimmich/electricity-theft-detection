@@ -2,9 +2,7 @@ package com.electricitytheft;
 
 import java.io.IOException;
 import java.io.Reader;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -60,7 +58,7 @@ public class XGBoostDataLoader {
     static List<Consumer> loadDevelopment(DevelopmentDataAccess access) throws IOException {
         List<String> header = new ArrayList<>(List.of("CONS_NO", "FLAG"));
         header.addAll(List.of(FEATURE_NAMES));
-        return readRows(access.features(), access.assignments(), header,
+        return readRows(Files.newBufferedReader(access.features()), access.assignments(), header,
                 (row, id, assignment) -> {
                     if (parseLabel(row.get("FLAG")) != assignment.label()) {
                         throw new IOException("Development feature label mismatch.");
@@ -74,7 +72,11 @@ public class XGBoostDataLoader {
     }
 
     static List<Prediction> loadPredictions(DevelopmentDataAccess access) throws IOException {
-        return readRows(access.predictions(), access.assignments(),
+        return readPredictions(access, Files.newBufferedReader(access.predictions()));
+    }
+
+    static List<Prediction> readPredictions(DevelopmentDataAccess access, Reader input) throws IOException {
+        return readRows(input, access.assignments(),
                 List.of("consumer_id", "fold", "actual_label", "theft_score"),
                 (row, id, assignment) -> {
                     int fold = Integer.parseInt(row.get("fold").trim());
@@ -95,12 +97,12 @@ public class XGBoostDataLoader {
     }
 
     // Consume each authorized assignment exactly once, regardless of CSV order.
-    private static <T> List<T> readRows(Path path,
+    private static <T> List<T> readRows(Reader reader,
             Map<String, DevelopmentDataAccess.Assignment> assignments,
             List<String> header, RowParser<T> rowParser) throws IOException {
         var remaining = new HashMap<>(assignments);
         List<T> rows = new ArrayList<>(remaining.size());
-        try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8);
+        try (reader;
              CSVParser parser = CSVFormat.DEFAULT.builder().setHeader()
                      .setSkipHeaderRecord(true).setIgnoreEmptyLines(false).get().parse(reader)) {
             if (!parser.getHeaderNames().equals(header)) {

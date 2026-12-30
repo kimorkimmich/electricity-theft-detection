@@ -39,6 +39,8 @@ public final class DevelopmentDataAccess {
     public record Assignment(int label, int fold) {}
 
     private final Path root;
+    private final String trustedPin;
+    private final JsonNode metadata;
     private final JsonNode hashes;
     private final String featureFile;
     private final Map<String, Assignment> assignments;
@@ -51,6 +53,7 @@ public final class DevelopmentDataAccess {
     // Package-private for isolated synthetic tests. No runtime override of population size.
     DevelopmentDataAccess(Path directory, String pin, int population) throws IOException {
         require(validDigest(pin), "Missing or invalid external manifest pin: " + PIN);
+        trustedPin = pin;
         root = directory.toAbsolutePath().normalize();
         checkDirectory(root);
         Path manifest = regular(MANIFEST);
@@ -70,6 +73,7 @@ public final class DevelopmentDataAccess {
                 && doc.path("featureCount").isInt() && doc.path("featureCount").intValue() == 17
                 && HISTORICAL_PROVENANCE.equals(doc.path("historicalProvenance").textValue()),
                 "Invalid development manifest metadata");
+        metadata = doc;
         hashes = doc.path("sha256");
         require(hashes.isObject(), "Missing development file fingerprints");
         for (var entry : hashes.properties()) {
@@ -105,6 +109,31 @@ public final class DevelopmentDataAccess {
 
     public Map<String, Assignment> assignments() {
         return assignments;
+    }
+
+    // Only report digests after revalidating the files against the original external pin.
+    Map<String, Object> experimentInputs() throws IOException {
+        require(trustedPin.equals(fingerprint(regular(MANIFEST))), "Development manifest changed");
+        require(!FEATURES.equals(featureFile), "Historical features cannot start experiments");
+        input(ASSIGNMENTS);
+        features();
+        return Map.of("partition", "development", "manifestSha256", trustedPin,
+                "sourceRawSha256", metadata.path("sourceRawSha256").asText("UNAVAILABLE"),
+                "sourceSplitSha256", metadata.path("sourceSplitSha256").asText("UNAVAILABLE"),
+                "population", assignments.size(), "variant", metadata.get("featureVariant").asText(),
+                "features", featureFile, "featureSha256", hashes.get(featureFile).asText(),
+                "assignments", ASSIGNMENTS, "assignmentSha256", hashes.get(ASSIGNMENTS).asText());
+    }
+
+    Path experiments() throws IOException {
+        Path dir = generated().resolve("experiments");
+        try {
+            Files.createDirectory(dir);
+        } catch (java.nio.file.FileAlreadyExistsException exists) {
+            // Another run may have initialized this shared directory.
+        }
+        checkDirectory(dir);
+        return dir;
     }
 
     public Path features() throws IOException {
@@ -242,11 +271,11 @@ public final class DevelopmentDataAccess {
         return Map.copyOf(records);
     }
 
-    private static boolean validDigest(String value) {
+    static boolean validDigest(String value) {
         return value != null && value.matches("[0-9a-f]{64}");
     }
 
-    private static MessageDigest sha256() {
+    static MessageDigest sha256() {
         try {
             return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException ex) {

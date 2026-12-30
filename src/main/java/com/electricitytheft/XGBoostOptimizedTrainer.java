@@ -88,9 +88,23 @@ public class XGBoostOptimizedTrainer {
         Locale.setDefault(Locale.US);
 
         DevelopmentDataAccess access = DevelopmentDataAccess.open();
+        ExperimentRun.execute(access, ExperimentRun.Type.OPTIMIZED, plan(access),
+                run -> perform(access, run));
+    }
+
+    static ExperimentPlan plan(DevelopmentDataAccess access) {
+        return ExperimentPlan.training("Pooled distinct-score sweep, max F1/F2 and recall constraints;"
+                + " per-fold round K by descending score, ID tie break",
+                Map.of("recallTargets", RECALL_TARGETS, "topFractions", TOP_PERCENTAGES,
+                        "weightMultiplier", WEIGHT_MULTIPLIER),
+                ExperimentPlan.folds(ExperimentPlan.classRatios(access), 94, BOOSTING_ROUNDS,
+                        ratio -> buildParameters(ratio * WEIGHT_MULTIPLIER)));
+    }
+
+    private static void perform(DevelopmentDataAccess access, ExperimentRun run) throws Exception {
+        Path outputDir = run.artifacts();
         List<XGBoostDataLoader.Consumer> development =
                 XGBoostDataLoader.loadDevelopment(access);
-        Path outputDir = access.newRun("optimized_xgboost");
 
         System.out.println(
                 "========================================");
@@ -185,6 +199,7 @@ public class XGBoostOptimizedTrainer {
                 Map<String, Object> params =
                         buildParameters(scalePosWeight);
 
+                run.checkFit(94, fold, BOOSTING_ROUNDS, params);
                 long trainStart = System.nanoTime();
 
                 model = XGBoost.train(

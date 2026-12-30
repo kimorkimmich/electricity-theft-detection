@@ -8,6 +8,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Locale;
 import java.util.Optional;
 
@@ -34,7 +35,20 @@ public final class XGBoostTier1Finalizer {
         if (!(target > 0 && target <= 1 && budget > 0 && budget <= 1))
             throw new IllegalArgumentException("Usage: XGBoostTier1Finalizer [recall 0..1] [budget 0..1]");
         DevelopmentDataAccess access = DevelopmentDataAccess.open();
-        List<Prediction> all = XGBoostDataLoader.loadPredictions(access);
+        ExperimentRun.execute(access, ExperimentRun.Type.FINALIZATION, plan(access, target, budget),
+                run -> perform(run, target, budget));
+    }
+
+    static ExperimentPlan plan(DevelopmentDataAccess access, double target, double budget) {
+        return ExperimentPlan.screening("Pooled recall threshold; per-fold ceil K of survivors, score descending then ID;"
+                + " minimize forwarded under recall and budget constraints",
+                Map.of("target", target, "budget", budget, "initialRecallPercent", INITIAL_RECALL,
+                        "topPercent", TOP_PERCENT));
+    }
+
+    private static void perform(ExperimentRun run, double target, double budget) throws Exception {
+        Path outputDir = run.artifacts();
+        List<Prediction> all = run.predictions();
         all.sort(ORDER);
         int positives = (int) all.stream().filter(p -> p.label() == 1).count();
         if (positives == 0 || positives == all.size()) throw new IllegalStateException("Both labels required");
@@ -57,7 +71,6 @@ public final class XGBoostTier1Finalizer {
                         1.0 - (double) k / all.size()));
             }
         }
-        Path outputDir = access.newRun("tier1_final");
         try (CSVPrinter csv = output(outputDir, "all_configurations.csv")) {
             header(csv); for (Config c : configs) print(csv,c,all.size(),positives);
         }

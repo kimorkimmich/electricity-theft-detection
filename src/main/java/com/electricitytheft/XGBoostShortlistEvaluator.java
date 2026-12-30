@@ -8,6 +8,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Locale;
 import java.util.Optional;
 
@@ -17,6 +18,7 @@ public class XGBoostShortlistEvaluator {
 
     private static final int NUM_FOLDS = 5;
 
+    private static final double[] FINAL_RECALL_TARGETS = {0.70, 0.75, 0.80, 0.85, 0.90, 0.95};
     private static final double[] THRESHOLDS = {
             0.0600994974,
             0.0508563370,
@@ -60,8 +62,19 @@ public class XGBoostShortlistEvaluator {
         Locale.setDefault(Locale.US);
 
         DevelopmentDataAccess access = DevelopmentDataAccess.open();
-        List<Prediction> predictions = XGBoostDataLoader.loadPredictions(access);
-        Path outputDir = access.newRun("combined_shortlist");
+        ExperimentRun.execute(access, ExperimentRun.Type.SHORTLIST, plan(access),
+                run -> perform(run));
+    }
+
+    static ExperimentPlan plan(DevelopmentDataAccess access) {
+        return ExperimentPlan.screening("Fixed thresholds; per-fold ceil K of survivors, score descending then ID",
+                Map.of("thresholds", THRESHOLDS, "recallTargetsPercent", RECALL_TARGETS,
+                        "topPercent", TOP_PERCENTAGES, "finalRecallTargets", FINAL_RECALL_TARGETS));
+    }
+
+    private static void perform(ExperimentRun run) throws Exception {
+        Path outputDir = run.artifacts();
+        List<Prediction> predictions = run.predictions();
 
         int totalFraud = countFraud(predictions);
 
@@ -359,11 +372,6 @@ public class XGBoostShortlistEvaluator {
     private static void printBestConfigurations(
             List<Result> results) {
 
-        double[] finalRecallTargets = {
-                0.70, 0.75, 0.80,
-                0.85, 0.90, 0.95
-        };
-
         System.out.println(
                 "\n========================================");
 
@@ -373,7 +381,7 @@ public class XGBoostShortlistEvaluator {
         System.out.println(
                 "========================================");
 
-        for (double target : finalRecallTargets) {
+        for (double target : FINAL_RECALL_TARGETS) {
 
             Optional<Result> best = results.stream()
 

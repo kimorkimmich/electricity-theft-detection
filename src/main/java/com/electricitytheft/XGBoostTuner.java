@@ -110,9 +110,29 @@ public class XGBoostTuner {
                 "========================================");
 
         DevelopmentDataAccess access = DevelopmentDataAccess.open();
+        List<Config> configurations = generateConfigurations();
+        ExperimentRun.execute(access, ExperimentRun.Type.TUNING, plan(access, configurations),
+                run -> perform(access, run, configurations));
+    }
+
+    private static ExperimentPlan plan(DevelopmentDataAccess access, List<Config> configurations) {
+        var ratios = ExperimentPlan.classRatios(access);
+        List<ExperimentPlan.Fit> fits = new ArrayList<>();
+        for (int i = 0; i < configurations.size(); i++) {
+            Config config = configurations.get(i);
+            fits.addAll(ExperimentPlan.folds(ratios, i + 1, config.rounds(),
+                    ratio -> buildParameters(config, ratio)));
+        }
+        return ExperimentPlan.training("Seeded unique random search with baseline first; rank mean fold AP"
+                + " then reduction at 95% recall, descending",
+                Map.of("seed", SEED, "generator", "java.util.Random", "trials", configurations,
+                        "topFractions", List.of(0.20, 0.30), "recallTargets", List.of(0.90, 0.95)), fits);
+    }
+
+    private static void perform(DevelopmentDataAccess access, ExperimentRun run, List<Config> configurations) throws Exception {
+        Path outputDir = run.artifacts();
         List<XGBoostDataLoader.Consumer> development =
                 XGBoostDataLoader.loadDevelopment(access);
-        Path outputDir = access.newRun("hyperparameter_tuning");
 
         System.out.println("Features: " + NUM_FEATURES);
         System.out.println("Development: " + development.size());
@@ -121,9 +141,6 @@ public class XGBoostTuner {
 
         System.out.println("Total model fits: "
                 + NUM_TRIALS * NUM_FOLDS);
-
-        List<Config> configurations =
-                generateConfigurations();
 
         List<FoldData> folds =
                 prepareFolds(development);
@@ -150,7 +167,7 @@ public class XGBoostTuner {
 
                     TrialResult result =
                             evaluateConfiguration(
-                                    trial, config, folds);
+                                    trial, config, folds, run);
 
                     results.add(result);
 
@@ -411,7 +428,7 @@ public class XGBoostTuner {
     private static TrialResult evaluateConfiguration(
             int trial,
             Config config,
-            List<FoldData> folds)
+            List<FoldData> folds, ExperimentRun run)
             throws Exception {
 
         double[] foldAP = new double[NUM_FOLDS];
@@ -432,6 +449,7 @@ public class XGBoostTuner {
             Map<String, Object> params =
                     buildParameters(config, fold.classRatio());
 
+            run.checkFit(trial, i, config.rounds(), params);
             long start = System.nanoTime();
 
             Booster model = XGBoost.train(
