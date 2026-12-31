@@ -49,11 +49,37 @@ public final class DevelopmentDataAccess {
     private final String featureFile;
     private final Map<String, Assignment> assignments;
 
+    private final DevelopmentDataAccess parent;
+    private final PreprocessingVariant selected;
+
     public static DevelopmentDataAccess open() throws IOException {
+        String release = System.getProperty("powerguard.development.release", "");
         String pin = System.getProperty(PIN);
-        require(PHASE_1C_PIN.equals(pin), "Missing or unapproved Phase 1C manifest fingerprint");
-        return new DevelopmentDataAccess(Path.of("dataset", "isolated", "development"),
-                pin, DatasetPartitioner.ORIGINAL.development());
+        PreprocessingVariant variant = selection(release, pin);
+        var original = new DevelopmentDataAccess(Path.of("dataset", "isolated", "development"),
+                PHASE_1C_PIN, DatasetPartitioner.ORIGINAL.development());
+        return variant == null ? original : new DevelopmentDataAccess(original, variant);
+    }
+
+    static PreprocessingVariant selection(String release, String pin) throws IOException {
+        if ("V1".equals(release) && PHASE_1C_PIN.equals(pin)) return null;
+        if (ReleaseV2.PIN.equals(pin)) {
+            if ("V2_CAPPED".equals(release)) return PreprocessingVariant.CAPPED;
+            if ("V2_UNCAPPED".equals(release)) return PreprocessingVariant.UNCAPPED;
+        }
+        throw new IOException("Explicit development release and matching approved fingerprint required");
+    }
+
+    private DevelopmentDataAccess(DevelopmentDataAccess parent, PreprocessingVariant selected) throws IOException {
+        this.parent = parent;
+        this.selected = selected;
+        staging = false;
+        trustedPin = ReleaseV2.PIN;
+        root = Path.of("dataset", "r4-v2").toAbsolutePath().normalize();
+        assignments = parent.assignments;
+        featureFile = selected.featureName();
+        metadata = ReleaseV2.validate(root, parent);
+        hashes = metadata.get("sha256");
     }
 
     // Package-private for isolated synthetic tests. Real-sized releases must match the issuance record.
@@ -70,6 +96,8 @@ public final class DevelopmentDataAccess {
     }
 
     private DevelopmentDataAccess(Path directory, String pin, int population, boolean staging) throws IOException {
+        parent = null;
+        selected = null;
         this.staging = staging;
         require(staging || population != DatasetPartitioner.ORIGINAL.development() || PHASE_1C_PIN.equals(pin),
                 "Manifest fingerprint differs from approved Phase 1C release");
@@ -137,6 +165,17 @@ public final class DevelopmentDataAccess {
     // Only report digests after revalidating the files against the original external pin.
     Map<String, Object> experimentInputs() throws IOException {
         require(!staging, "Preparation inputs cannot start experiments");
+        if (parent != null) {
+            parent.input(ASSIGNMENTS);
+            features();
+            return Map.ofEntries(Map.entry("partition", "development"), Map.entry("manifestSha256", trustedPin),
+                    Map.entry("parentManifestSha256", PHASE_1C_PIN), Map.entry("population", assignments.size()),
+                    Map.entry("variant", selected.name()), Map.entry("features", featureFile),
+                    Map.entry("featureSha256", hashes.get(featureFile).asText()), Map.entry("assignments", ASSIGNMENTS),
+                    Map.entry("assignmentSha256", DatasetPartitioner.ORIGINAL.developmentHash()),
+                    Map.entry("maskSha256", hashes.get(ReleaseV2.MASK).asText()),
+                    Map.entry("readingsSha256", hashes.get(ReleaseV2.series(selected)).asText()));
+        }
         VerifiedInput.capture(root.resolve(MANIFEST), trustedPin);
         require(!FEATURES.equals(featureFile), "Historical features cannot start experiments");
         captureInput(ASSIGNMENTS);
@@ -164,12 +203,27 @@ public final class DevelopmentDataAccess {
         return input(featureFile);
     }
 
+    public VerifiedInput readings(PreprocessingVariant variant) throws IOException {
+        return input(parent == null ? variant.inputName() : ReleaseV2.series(variant));
+    }
+
+    public VerifiedInput observationMask() throws IOException {
+        return input(ReleaseV2.MASK);
+    }
+
     public VerifiedInput predictions() throws IOException {
+        require(parent == null, "No historical predictions for v2");
         features(); // Recheck the input fingerprint as well as the pinned OOF lineage.
         return captureInput(OOF);
     }
 
     public VerifiedInput input(String name) throws IOException {
+        if (parent != null) {
+            require(featureFile.equals(name) || ReleaseV2.series(selected).equals(name)
+                    || ReleaseV2.MASK.equals(name), "Input outside selected v2 release");
+            VerifiedInput.capture(root.resolve(ReleaseV2.MANIFEST), trustedPin);
+            return VerifiedInput.capture(root.resolve(name), hashes.get(name).asText());
+        }
         VerifiedInput.capture(root.resolve(MANIFEST), trustedPin);
         return captureInput(name);
     }

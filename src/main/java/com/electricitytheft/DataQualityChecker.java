@@ -27,7 +27,7 @@ public class DataQualityChecker {
 
         PreprocessingVariant variant = PreprocessingVariant.fromArgs(args);
         DevelopmentDataAccess access = DevelopmentDataAccess.open();
-        var input = access.input(variant.inputName());
+        var input = access.readings(variant);
         Path output = access.output("quality_" + variant.inputName());
 
         var remaining = new java.util.HashMap<>(access.assignments());

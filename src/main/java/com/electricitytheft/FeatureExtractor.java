@@ -48,7 +48,7 @@ public final class FeatureExtractor {
     static VerifiedInput extractForPreview(DevelopmentDataAccess access, PreprocessingVariant variant)
             throws IOException {
         if (variant == null) throw new IllegalArgumentException("Choose CAPPED or UNCAPPED.");
-        var source = access.input(variant.inputName());
+        var source = access.readings(variant);
         Path destination = access.output(variant.featureName());
         Path staged = access.newRun("extract").resolve(variant.featureName() + ".partial");
         var digest = DevelopmentDataAccess.sha256();

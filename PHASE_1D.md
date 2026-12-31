@@ -129,7 +129,7 @@ For a separately authorized future run, replace placeholders with approved
 values. These templates launch real workflows and are not test commands.
 
 ```powershell
-mvn compile exec:java "-Dexec.mainClass=com.electricitytheft.<entry-point>" "-Dpowerguard.development.manifestSha256=<trusted-development-pin>"
+mvn compile exec:java "-Dexec.mainClass=com.electricitytheft.<entry-point>" "-Dpowerguard.development.release=<approved-release>" "-Dpowerguard.development.manifestSha256=<trusted-development-pin>"
 ```
 
 Capture the printed producer ID and completed manifest SHA-256 outside the
@@ -138,7 +138,7 @@ additional system properties. The finalizer retains its optional recall and
 budget arguments, for example `"-Dexec.args=0.90 1.0"`.
 
 ```powershell
-mvn compile exec:java "-Dexec.mainClass=com.electricitytheft.<screening-entry-point>" "-Dpowerguard.development.manifestSha256=<trusted-development-pin>" "-Dpowerguard.parent.id=<authorized-optimized-uuid>" "-Dpowerguard.parent.manifestSha256=<trusted-completed-manifest-pin>"
+mvn compile exec:java "-Dexec.mainClass=com.electricitytheft.<screening-entry-point>" "-Dpowerguard.development.release=<approved-release>" "-Dpowerguard.development.manifestSha256=<trusted-development-pin>" "-Dpowerguard.parent.id=<authorized-optimized-uuid>" "-Dpowerguard.parent.manifestSha256=<trusted-completed-manifest-pin>"
 ```
 
 Consumers accept only a direct UUID child of the approved experiments directory.

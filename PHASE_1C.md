@@ -60,11 +60,10 @@ area private. Cleaning reports contain staging paths from before publication.
 
 ## Development
 
-The layout above describes the issued Phase 1C release. R1 generates separate
-v2 features. R2 still admits only the independently recorded Phase 1C manifest
-in normal development. The caller must supply the matching external pin.
-Provisioning never rotates that approval. A future release requires separate
-review of its provenance, digest and code change before it can be used.
+The layout above describes the issued Phase 1C release. Specify
+`-Dpowerguard.development.release=V1`, `V2_CAPPED` or `V2_UNCAPPED`
+and supply the corresponding external pin. See [release verification](research/README.md).
+There is no default release. Provisioning never rotates a trusted pin.
 
 Capture the printed manifest digest at preparation time in a separate trusted
 record. Supply it as `-Dpowerguard.development.manifestSha256=<trusted digest>`
@@ -75,7 +74,7 @@ development process read-only provisioned inputs and write access to generated/
 only. The application does not configure OS permissions or OneDrive sharing.
 
 Use `DevelopmentDataAccess.open()` for all development consumers. Open a reader
-with `try (var reader = access.input(variant.inputName()).reader())` and join IDs
+with `try (var reader = access.readings(variant).reader())` and join IDs
 to `access.assignments()`. Each verified input owns a private in-memory snapshot.
 Parse only that snapshot. Paths in reports are for identification. The manifest
 limit is 1 MiB and the per-input limit is 256 MiB. Budget heap for the largest

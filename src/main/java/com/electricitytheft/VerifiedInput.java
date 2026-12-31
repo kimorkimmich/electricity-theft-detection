@@ -42,7 +42,7 @@ public final class VerifiedInput {
 
     static VerifiedInput capture(Path path, String expected) throws IOException {
         var before = inspect(path);
-        long limit = path.getFileName().toString().equals(DevelopmentDataAccess.MANIFEST)
+        long limit = Set.of(DevelopmentDataAccess.MANIFEST, ReleaseV2.MANIFEST).contains(path.getFileName().toString())
                 ? 1024 * 1024 : 256L * 1024 * 1024;
         if (before.size() <= 0 || before.size() > limit) throw new IOException("Invalid development input size");
         Set<OpenOption> options = WINDOWS
