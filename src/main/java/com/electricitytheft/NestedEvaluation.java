@@ -34,26 +34,8 @@ final class NestedEvaluation {
         var inside = population.stream().filter(m -> m.fold() != outer).toList();
         var outside = population.stream().filter(m -> m.fold() == outer).toList();
         check(!outside.isEmpty() && !candidates.isEmpty() && Set.copyOf(candidates).size() == candidates.size());
-        String best = null;
-        double highest = -1;
-        for (String candidate : List.copyOf(candidates)) {
-            check(!candidate.isBlank());
-            double sum = 0;
-            for (int fold = 0; fold < 5; fold++) {
-                if (fold == outer) continue;
-                int inner = fold;
-                var train = inside.stream().filter(m -> m.fold() != inner).toList();
-                var validation = inside.stream().filter(m -> m.fold() == inner).toList();
-                check(!validation.isEmpty());
-                sum += PredictionMetrics.calculate(score(candidate, train, validation, scorer)).ap();
-            }
-            if (sum / 4 > highest) {
-                best = candidate;
-                highest = sum / 4;
-            }
-        }
-        // Frozen candidate order resolves AP ties. No threshold or K search here.
-        Lock locked = new Lock(outer, best, highest, fixedPolicy);
+        var selection = select(inside, outer, candidates, scorer);
+        Lock locked = new Lock(outer, selection.winner(), selection.means().get(selection.winner()), fixedPolicy);
         var predictions = score(locked.candidate(), inside, outside, scorer);
         var policy = locked.policy();
         int survivors = (int) predictions.stream().filter(p -> p.score() >= policy.threshold()).count();
@@ -66,7 +48,40 @@ final class NestedEvaluation {
         return new Assessment(locked, predictions, counts, feasible, Set.copyOf(forwarded));
     }
 
-    private static List<Prediction> score(String candidate, List<Member> train, List<Member> validation,
+    record Selection(String winner, Map<String, Double> means, List<List<Prediction>> winningFolds) {}
+
+    static Selection select(List<Member> inside, int outer, List<String> candidates, Scorer scorer) {
+        check(outer >= 0 && outer < 5 && inside.stream().noneMatch(m -> m.fold() == outer));
+        var means = new LinkedHashMap<String, Double>();
+        List<List<Prediction>> winner = List.of();
+        String best = null;
+        double highest = -1;
+        for (String candidate : List.copyOf(candidates)) {
+            check(!candidate.isBlank() && !means.containsKey(candidate));
+            double sum = 0;
+            var folds = new ArrayList<List<Prediction>>();
+            for (int fold = 0; fold < 5; fold++) {
+                if (fold == outer) continue;
+                int inner = fold;
+                var train = inside.stream().filter(m -> m.fold() != inner).toList();
+                var validation = inside.stream().filter(m -> m.fold() == inner).toList();
+                check(!validation.isEmpty());
+                var predictions = score(candidate, train, validation, scorer);
+                folds.add(predictions);
+                sum += PredictionMetrics.calculate(predictions).ap();
+            }
+            means.put(candidate, sum / 4);
+            if (sum / 4 > highest) {
+                best = candidate;
+                highest = sum / 4;
+                winner = List.copyOf(folds);
+            }
+        }
+        check(best != null);
+        return new Selection(best, Map.copyOf(means), winner);
+    }
+
+    static List<Prediction> score(String candidate, List<Member> train, List<Member> validation,
                                           Scorer scorer) {
         var values = new HashMap<String, Double>();
         var scores = scorer.fitAndScore(candidate, train, validation.stream().map(Member::id).toList());

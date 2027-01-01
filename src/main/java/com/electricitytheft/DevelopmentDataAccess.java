@@ -55,6 +55,10 @@ public final class DevelopmentDataAccess {
     public static DevelopmentDataAccess open() throws IOException {
         String release = System.getProperty("powerguard.development.release", "");
         String pin = System.getProperty(PIN);
+        return open(release, pin);
+    }
+
+    static DevelopmentDataAccess open(String release, String pin) throws IOException {
         PreprocessingVariant variant = selection(release, pin);
         var original = new DevelopmentDataAccess(Path.of("dataset", "isolated", "development"),
                 PHASE_1C_PIN, DatasetPartitioner.ORIGINAL.development());

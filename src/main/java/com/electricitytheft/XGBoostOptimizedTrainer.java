@@ -18,10 +18,10 @@ import java.util.Map;
 public class XGBoostOptimizedTrainer {
 
     private static final int NUM_FOLDS = 5;
-    private static final int BOOSTING_ROUNDS = 150;
+    static final int BOOSTING_ROUNDS = 150;
     private static final int SEED = 42;
 
-    private static final double WEIGHT_MULTIPLIER = 0.1;
+    static final double WEIGHT_MULTIPLIER = 0.1;
 
     private static final int NUM_FEATURES =
             XGBoostDataLoader.FEATURE_NAMES.length;
@@ -391,7 +391,7 @@ public class XGBoostOptimizedTrainer {
     // TRIAL 94 HYPERPARAMETERS
     // ==================================================
 
-    private static Map<String, Object> buildParameters(
+    static Map<String, Object> buildParameters(
             double scalePosWeight) {
 
         Map<String, Object> params = new HashMap<>();

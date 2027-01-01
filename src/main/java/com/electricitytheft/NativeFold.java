@@ -37,9 +37,9 @@ final class NativeFold implements AutoCloseable {
         heldOut = development.stream().filter(c -> c.fold == fold).toList();
         trainHash = membership(training);
         validationHash = membership(heldOut);
-        train = matrix(training);
+        train = matrix(training, true);
         try {
-            validation = matrix(heldOut);
+            validation = matrix(heldOut, false);
         } catch (Exception | Error failure) {
             train.dispose();
             throw failure;
@@ -50,7 +50,7 @@ final class NativeFold implements AutoCloseable {
         return digest(serialize(consumers.stream().map(c -> c.consumerId).toList()));
     }
 
-    private static DMatrix matrix(List<Consumer> rows) throws Exception {
+    private static DMatrix matrix(List<Consumer> rows, boolean fitting) throws Exception {
         int width = XGBoostDataLoader.FEATURE_NAMES.length;
         float[] data = new float[rows.size() * width], labels = new float[rows.size()];
         for (int i = 0; i < rows.size(); i++) {
@@ -61,7 +61,7 @@ final class NativeFold implements AutoCloseable {
         }
         var result = new DMatrix(data, rows.size(), width, Float.NaN);
         try {
-            result.setLabel(labels);
+            if (fitting) result.setLabel(labels);
             return result;
         } catch (Exception | Error failure) {
             result.dispose();
@@ -107,7 +107,10 @@ final class NativeFold implements AutoCloseable {
     }
 
     @Override public void close() {
-        validation.dispose();
-        train.dispose();
+        try {
+            validation.dispose();
+        } finally {
+            train.dispose();
+        }
     }
 }

@@ -18,7 +18,7 @@ import java.util.Map;
 public class XGBoostTrainer {
 
     private static final int NUM_FOLDS = 5;
-    private static final int BOOSTING_ROUNDS = 150;
+    static final int BOOSTING_ROUNDS = 150;
 
     private static final double[] RECALL_TARGETS = {
             0.90, 0.95, 0.98
@@ -84,7 +84,7 @@ public class XGBoostTrainer {
     // MAIN METHOD
     // ==========================================
 
-    private static Map<String, Object> buildParameters(double scalePosWeight) {
+    static Map<String, Object> buildParameters(double scalePosWeight) {
         Map<String, Object> params =
                 new HashMap<>();
 
